@@ -1,5 +1,5 @@
 Bootstrap: docker
-From: valkey/valkey:7.2.6
+From: valkey/valkey:8.1.4
 
 %environment
     # ALLOW_EMPTY_PASSWORD is recommended only for development.
@@ -12,4 +12,4 @@ From: valkey/valkey:7.2.6
 
 %runscript
     : > /log/valkey.log
-    exec valkey-server --port 6380 --logfile /log/valkey.log --dir /data --save ""
+    exec valkey-server --port 6380 --logfile /log/valkey.log --dir /data --save "" --io-threads 4
