@@ -419,10 +419,8 @@ echo "$(current_datetime) - Reading from Kafka output topic"
 if [ "$APPTAINER" == "true" ]; then
   python "$TESTS_DIR/throughput/read-kafka-output.py" --server "localhost:$KAFKA_PORT"
 else
-  python "$TESTS_DIR/throughput/read-kafka-output.py"
+  uv run "$TESTS_DIR/throughput/read-kafka-output.py"
 fi
-# TODO: check for uv implementation
-# uv run "$TESTS_DIR/throughput/read-kafka-output.py"
 
 # -----------------------------
 # Export MongoDB collection stats to JSON for analysis
