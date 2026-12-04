@@ -1840,6 +1840,582 @@ impl super::arrow::FromRecordBatch for FourFgl {
 
 impl HasCoordinates for FourFgl {}
 
+// ---------------------------------------------------------------------------
+// REGALADE v2 -- parquet, converted from slices of the published FITS table
+// ---------------------------------------------------------------------------
+
+/// One galaxy of REGALADE v2 (Tranin et al. 2026), as host association reads
+/// it: `D` in Mpc and `R1`, the ellipse's semi-major axis, in arcseconds.
+///
+/// `_id` is the row's position in `regalade_v2.fits`. Some galaxies have two
+/// rows with different distances, and so different masses; both are kept.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Regalade {
+    #[serde(rename(serialize = "_id"))]
+    pub row: i64,
+    pub ra: f64,
+    pub dec: f64,
+    #[serde(rename(serialize = "D"))]
+    pub dist_mpc: Option<f64>,
+    pub z: Option<f64>,
+    /// Input catalog the redshift came from.
+    pub ref_z_in: Option<i64>,
+    #[serde(rename(serialize = "R1"))]
+    pub r1: Option<f64>,
+    /// log10 of the stellar mass in solar masses, computed at `D`.
+    #[serde(rename(serialize = "logM"))]
+    pub log_mstar: Option<f64>,
+}
+
+impl super::arrow::FromRecordBatch for Regalade {
+    fn from_batch(
+        batch: &::arrow::array::RecordBatch,
+    ) -> Result<Vec<Self>, super::arrow::ColumnError> {
+        use super::arrow::{f64_column, i64_column};
+
+        let row = i64_column(batch, "row")?;
+        let ra = f64_column(batch, "gal_ra")?;
+        let dec = f64_column(batch, "gal_dec")?;
+        let dist_mpc = f64_column(batch, "D")?;
+        let z = f64_column(batch, "z")?;
+        let ref_z_in = i64_column(batch, "ref_z_in")?;
+        let r1 = f64_column(batch, "R1")?;
+        let log_mstar = f64_column(batch, "logM")?;
+
+        let mut rows = Vec::with_capacity(batch.num_rows());
+        for i in 0..batch.num_rows() {
+            let (Some(row), Some(ra), Some(dec)) = (row[i], ra[i], dec[i]) else {
+                continue;
+            };
+            rows.push(Regalade {
+                row,
+                ra,
+                dec,
+                dist_mpc: dist_mpc[i],
+                z: z[i],
+                ref_z_in: ref_z_in[i],
+                r1: r1[i],
+                log_mstar: log_mstar[i],
+            });
+        }
+        Ok(rows)
+    }
+}
+
+impl HasCoordinates for Regalade {}
+
+// ---------------------------------------------------------------------------
+// Euclid DR1 -- parquet, joined and filtered by boompy from IRSA's HATS tables
+// ---------------------------------------------------------------------------
+
+/// One Euclid DR1 object with a reliable spectroscopic redshift: a galaxy or
+/// QSO whose rank-0 redshift for its SPE class has `spe_z_prob` >= 0.99.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EuclidSpe {
+    #[serde(rename(serialize = "_id"))]
+    pub object_id: i64,
+    pub ra: f64,
+    pub dec: f64,
+    /// `wide` or `deep`.
+    pub survey: String,
+    /// `galaxy` or `qso`, the class the redshift was fitted for.
+    pub spe_class: String,
+    pub spe_star_prob: Option<f64>,
+    pub spe_gal_prob: Option<f64>,
+    pub spe_qso_prob: Option<f64>,
+    pub spe_z: f64,
+    pub spe_z_err: Option<f64>,
+    pub spe_z_prob: Option<f64>,
+    pub spe_z_rel: Option<f64>,
+    pub spe_subclass: Option<String>,
+}
+
+impl super::arrow::FromRecordBatch for EuclidSpe {
+    fn from_batch(
+        batch: &::arrow::array::RecordBatch,
+    ) -> Result<Vec<Self>, super::arrow::ColumnError> {
+        use super::arrow::{f64_column, i64_column, string_column};
+
+        let object_id = i64_column(batch, "object_id")?;
+        let ra = f64_column(batch, "ra")?;
+        let dec = f64_column(batch, "dec")?;
+        let survey = string_column(batch, "survey")?;
+        let spe_class = string_column(batch, "spe_class")?;
+        let spe_star_prob = f64_column(batch, "spe_star_prob")?;
+        let spe_gal_prob = f64_column(batch, "spe_gal_prob")?;
+        let spe_qso_prob = f64_column(batch, "spe_qso_prob")?;
+        let spe_z = f64_column(batch, "spe_z")?;
+        let spe_z_err = f64_column(batch, "spe_z_err")?;
+        let spe_z_prob = f64_column(batch, "spe_z_prob")?;
+        let spe_z_rel = f64_column(batch, "spe_z_rel")?;
+        let spe_subclass = string_column(batch, "spe_subclass")?;
+
+        let mut rows = Vec::with_capacity(batch.num_rows());
+        for i in 0..batch.num_rows() {
+            let (Some(object_id), Some(ra), Some(dec), Some(spe_z)) =
+                (object_id[i], ra[i], dec[i], spe_z[i])
+            else {
+                continue;
+            };
+            rows.push(EuclidSpe {
+                object_id,
+                ra,
+                dec,
+                survey: survey[i].clone().unwrap_or_default(),
+                spe_class: spe_class[i].clone().unwrap_or_default(),
+                spe_star_prob: spe_star_prob[i],
+                spe_gal_prob: spe_gal_prob[i],
+                spe_qso_prob: spe_qso_prob[i],
+                spe_z,
+                spe_z_err: spe_z_err[i],
+                spe_z_prob: spe_z_prob[i],
+                spe_z_rel: spe_z_rel[i],
+                spe_subclass: spe_subclass[i].clone(),
+            });
+        }
+        Ok(rows)
+    }
+}
+
+impl HasCoordinates for EuclidSpe {}
+
+/// One Euclid DR1 galaxy photometric redshift, for rows with `phz_flags` 0
+/// that PHZ accepts as a galaxy and not as a star. Fluxes are in µJy.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct EuclidPhz {
+    #[serde(rename(serialize = "_id"))]
+    pub object_id: i64,
+    pub ra: f64,
+    pub dec: f64,
+    pub survey: String,
+    pub phz_median: Option<f64>,
+    pub phz_70_int_1: Option<f64>,
+    pub phz_70_int_2: Option<f64>,
+    pub phz_90_int_1: Option<f64>,
+    pub phz_90_int_2: Option<f64>,
+    pub phz_mode_1: Option<f64>,
+    pub phz_mode_1_area: Option<f64>,
+    pub phz_mode_2: Option<f64>,
+    pub phz_mode_2_area: Option<f64>,
+    pub phz_classification: Option<i64>,
+    pub phz_flags: Option<i64>,
+    pub phz_weight: Option<f64>,
+    pub best_chi2: Option<f64>,
+    pub flux_vis_unif: Option<f64>,
+    pub flux_y_unif: Option<f64>,
+    pub flux_j_unif: Option<f64>,
+    pub flux_h_unif: Option<f64>,
+}
+
+impl super::arrow::FromRecordBatch for EuclidPhz {
+    fn from_batch(
+        batch: &::arrow::array::RecordBatch,
+    ) -> Result<Vec<Self>, super::arrow::ColumnError> {
+        use super::arrow::{f64_column, i64_column, string_column};
+
+        let object_id = i64_column(batch, "object_id")?;
+        let ra = f64_column(batch, "ra")?;
+        let dec = f64_column(batch, "dec")?;
+        let survey = string_column(batch, "survey")?;
+        let phz_median = f64_column(batch, "phz_median")?;
+        let phz_70_int_1 = f64_column(batch, "phz_70_int_1")?;
+        let phz_70_int_2 = f64_column(batch, "phz_70_int_2")?;
+        let phz_90_int_1 = f64_column(batch, "phz_90_int_1")?;
+        let phz_90_int_2 = f64_column(batch, "phz_90_int_2")?;
+        let phz_mode_1 = f64_column(batch, "phz_mode_1")?;
+        let phz_mode_1_area = f64_column(batch, "phz_mode_1_area")?;
+        let phz_mode_2 = f64_column(batch, "phz_mode_2")?;
+        let phz_mode_2_area = f64_column(batch, "phz_mode_2_area")?;
+        let phz_classification = i64_column(batch, "phz_classification")?;
+        let phz_flags = i64_column(batch, "phz_flags")?;
+        let phz_weight = f64_column(batch, "phz_weight")?;
+        let best_chi2 = f64_column(batch, "best_chi2")?;
+        let flux_vis_unif = f64_column(batch, "flux_vis_unif")?;
+        let flux_y_unif = f64_column(batch, "flux_y_unif")?;
+        let flux_j_unif = f64_column(batch, "flux_j_unif")?;
+        let flux_h_unif = f64_column(batch, "flux_h_unif")?;
+
+        let mut rows = Vec::with_capacity(batch.num_rows());
+        for i in 0..batch.num_rows() {
+            let (Some(object_id), Some(ra), Some(dec)) = (object_id[i], ra[i], dec[i]) else {
+                continue;
+            };
+            rows.push(EuclidPhz {
+                object_id,
+                ra,
+                dec,
+                survey: survey[i].clone().unwrap_or_default(),
+                phz_median: phz_median[i],
+                phz_70_int_1: phz_70_int_1[i],
+                phz_70_int_2: phz_70_int_2[i],
+                phz_90_int_1: phz_90_int_1[i],
+                phz_90_int_2: phz_90_int_2[i],
+                phz_mode_1: phz_mode_1[i],
+                phz_mode_1_area: phz_mode_1_area[i],
+                phz_mode_2: phz_mode_2[i],
+                phz_mode_2_area: phz_mode_2_area[i],
+                phz_classification: phz_classification[i],
+                phz_flags: phz_flags[i],
+                phz_weight: phz_weight[i],
+                best_chi2: best_chi2[i],
+                flux_vis_unif: flux_vis_unif[i],
+                flux_y_unif: flux_y_unif[i],
+                flux_j_unif: flux_j_unif[i],
+                flux_h_unif: flux_h_unif[i],
+            });
+        }
+        Ok(rows)
+    }
+}
+
+impl HasCoordinates for EuclidPhz {}
+
+// ---------------------------------------------------------------------------
+// ZTF SCoPe -- parquet converted from Zenodo record 18894536 CSV archives
+// ---------------------------------------------------------------------------
+
+/// One light-curve row of the ZTF Source Classification Project (SCoPe) catalog.
+///
+/// Carries all 99 published columns verbatim: ZTF light-curve `_id`, crossmatch
+/// identifiers (`Gaia_EDR3___id`, `AllWISE___id`, `PS1_DR1___id`), position,
+/// Lomb-Scargle `period`, ZTF `field`/`ccd`/`quad`/`filter`, and the 44 DNN and
+/// 44 XGBoost class probabilities.
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct Scope {
+    #[serde(rename(serialize = "_id"))]
+    pub id: i64,
+    #[serde(rename(serialize = "Gaia_EDR3___id"))]
+    pub gaia_edr3_id: Option<i64>,
+    #[serde(rename(serialize = "AllWISE___id"))]
+    pub allwise_id: Option<i64>,
+    #[serde(rename(serialize = "PS1_DR1___id"))]
+    pub ps1_dr1_id: Option<i64>,
+    pub ra: f64,
+    pub dec: f64,
+    pub period: Option<f64>,
+    pub field: Option<i32>,
+    pub ccd: Option<i32>,
+    pub quad: Option<i32>,
+    pub filter: Option<i32>,
+    pub agn_dnn: Option<f64>,
+    pub bis_dnn: Option<f64>,
+    pub blend_dnn: Option<f64>,
+    pub blher_dnn: Option<f64>,
+    pub blyr_dnn: Option<f64>,
+    pub bogus_dnn: Option<f64>,
+    pub bright_dnn: Option<f64>,
+    pub ceph_dnn: Option<f64>,
+    pub ceph2_dnn: Option<f64>,
+    pub cv_dnn: Option<f64>,
+    pub dip_dnn: Option<f64>,
+    pub dp_dnn: Option<f64>,
+    pub dscu_dnn: Option<f64>,
+    pub e_dnn: Option<f64>,
+    pub ea_dnn: Option<f64>,
+    pub eb_dnn: Option<f64>,
+    pub el_dnn: Option<f64>,
+    pub emsms_dnn: Option<f64>,
+    pub ew_dnn: Option<f64>,
+    pub ext_dnn: Option<f64>,
+    pub fla_dnn: Option<f64>,
+    pub hp_dnn: Option<f64>,
+    pub i_dnn: Option<f64>,
+    pub longt_dnn: Option<f64>,
+    pub lpv_dnn: Option<f64>,
+    pub mir_dnn: Option<f64>,
+    pub mp_dnn: Option<f64>,
+    pub osarg_dnn: Option<f64>,
+    pub pnp_dnn: Option<f64>,
+    pub puls_dnn: Option<f64>,
+    pub rrab_dnn: Option<f64>,
+    pub rrblz_dnn: Option<f64>,
+    pub rrc_dnn: Option<f64>,
+    pub rrd_dnn: Option<f64>,
+    pub rrlyr_dnn: Option<f64>,
+    pub rscvn_dnn: Option<f64>,
+    pub saw_dnn: Option<f64>,
+    pub sin_dnn: Option<f64>,
+    pub srv_dnn: Option<f64>,
+    pub vnv_dnn: Option<f64>,
+    pub wp_dnn: Option<f64>,
+    pub wuma_dnn: Option<f64>,
+    pub wvir_dnn: Option<f64>,
+    pub yso_dnn: Option<f64>,
+    pub agn_xgb: Option<f64>,
+    pub bis_xgb: Option<f64>,
+    pub blend_xgb: Option<f64>,
+    pub blher_xgb: Option<f64>,
+    pub blyr_xgb: Option<f64>,
+    pub bogus_xgb: Option<f64>,
+    pub bright_xgb: Option<f64>,
+    pub ceph_xgb: Option<f64>,
+    pub ceph2_xgb: Option<f64>,
+    pub cv_xgb: Option<f64>,
+    pub dip_xgb: Option<f64>,
+    pub dp_xgb: Option<f64>,
+    pub dscu_xgb: Option<f64>,
+    pub e_xgb: Option<f64>,
+    pub ea_xgb: Option<f64>,
+    pub eb_xgb: Option<f64>,
+    pub el_xgb: Option<f64>,
+    pub emsms_xgb: Option<f64>,
+    pub ew_xgb: Option<f64>,
+    pub ext_xgb: Option<f64>,
+    pub fla_xgb: Option<f64>,
+    pub hp_xgb: Option<f64>,
+    pub i_xgb: Option<f64>,
+    pub longt_xgb: Option<f64>,
+    pub lpv_xgb: Option<f64>,
+    pub mir_xgb: Option<f64>,
+    pub mp_xgb: Option<f64>,
+    pub osarg_xgb: Option<f64>,
+    pub pnp_xgb: Option<f64>,
+    pub puls_xgb: Option<f64>,
+    pub rrab_xgb: Option<f64>,
+    pub rrblz_xgb: Option<f64>,
+    pub rrc_xgb: Option<f64>,
+    pub rrd_xgb: Option<f64>,
+    pub rrlyr_xgb: Option<f64>,
+    pub rscvn_xgb: Option<f64>,
+    pub saw_xgb: Option<f64>,
+    pub sin_xgb: Option<f64>,
+    pub srv_xgb: Option<f64>,
+    pub vnv_xgb: Option<f64>,
+    pub wp_xgb: Option<f64>,
+    pub wuma_xgb: Option<f64>,
+    pub wvir_xgb: Option<f64>,
+    pub yso_xgb: Option<f64>,
+}
+
+impl super::arrow::FromRecordBatch for Scope {
+    fn from_batch(
+        batch: &::arrow::array::RecordBatch,
+    ) -> Result<Vec<Self>, super::arrow::ColumnError> {
+        use super::arrow::{f64_column, i64_column};
+
+        let id = i64_column(batch, "_id")?;
+        let gaia_edr3_id = i64_column(batch, "Gaia_EDR3___id")?;
+        let allwise_id = i64_column(batch, "AllWISE___id")?;
+        let ps1_dr1_id = i64_column(batch, "PS1_DR1___id")?;
+        let ra = f64_column(batch, "ra")?;
+        let dec = f64_column(batch, "dec")?;
+        let period = f64_column(batch, "period")?;
+        // Read through `f64_column` so both float-formatted (`202.0`) and
+        // integer-formatted (`295`) parquets coerce cleanly to i32.
+        let field = f64_column(batch, "field")?;
+        let ccd = f64_column(batch, "ccd")?;
+        let quad = f64_column(batch, "quad")?;
+        let filter = f64_column(batch, "filter")?;
+
+        let agn_dnn = f64_column(batch, "agn_dnn")?;
+        let bis_dnn = f64_column(batch, "bis_dnn")?;
+        let blend_dnn = f64_column(batch, "blend_dnn")?;
+        let blher_dnn = f64_column(batch, "blher_dnn")?;
+        let blyr_dnn = f64_column(batch, "blyr_dnn")?;
+        let bogus_dnn = f64_column(batch, "bogus_dnn")?;
+        let bright_dnn = f64_column(batch, "bright_dnn")?;
+        let ceph_dnn = f64_column(batch, "ceph_dnn")?;
+        let ceph2_dnn = f64_column(batch, "ceph2_dnn")?;
+        let cv_dnn = f64_column(batch, "cv_dnn")?;
+        let dip_dnn = f64_column(batch, "dip_dnn")?;
+        let dp_dnn = f64_column(batch, "dp_dnn")?;
+        let dscu_dnn = f64_column(batch, "dscu_dnn")?;
+        let e_dnn = f64_column(batch, "e_dnn")?;
+        let ea_dnn = f64_column(batch, "ea_dnn")?;
+        let eb_dnn = f64_column(batch, "eb_dnn")?;
+        let el_dnn = f64_column(batch, "el_dnn")?;
+        let emsms_dnn = f64_column(batch, "emsms_dnn")?;
+        let ew_dnn = f64_column(batch, "ew_dnn")?;
+        let ext_dnn = f64_column(batch, "ext_dnn")?;
+        let fla_dnn = f64_column(batch, "fla_dnn")?;
+        let hp_dnn = f64_column(batch, "hp_dnn")?;
+        let i_dnn = f64_column(batch, "i_dnn")?;
+        let longt_dnn = f64_column(batch, "longt_dnn")?;
+        let lpv_dnn = f64_column(batch, "lpv_dnn")?;
+        let mir_dnn = f64_column(batch, "mir_dnn")?;
+        let mp_dnn = f64_column(batch, "mp_dnn")?;
+        let osarg_dnn = f64_column(batch, "osarg_dnn")?;
+        let pnp_dnn = f64_column(batch, "pnp_dnn")?;
+        let puls_dnn = f64_column(batch, "puls_dnn")?;
+        let rrab_dnn = f64_column(batch, "rrab_dnn")?;
+        let rrblz_dnn = f64_column(batch, "rrblz_dnn")?;
+        let rrc_dnn = f64_column(batch, "rrc_dnn")?;
+        let rrd_dnn = f64_column(batch, "rrd_dnn")?;
+        let rrlyr_dnn = f64_column(batch, "rrlyr_dnn")?;
+        let rscvn_dnn = f64_column(batch, "rscvn_dnn")?;
+        let saw_dnn = f64_column(batch, "saw_dnn")?;
+        let sin_dnn = f64_column(batch, "sin_dnn")?;
+        let srv_dnn = f64_column(batch, "srv_dnn")?;
+        let vnv_dnn = f64_column(batch, "vnv_dnn")?;
+        let wp_dnn = f64_column(batch, "wp_dnn")?;
+        let wuma_dnn = f64_column(batch, "wuma_dnn")?;
+        let wvir_dnn = f64_column(batch, "wvir_dnn")?;
+        let yso_dnn = f64_column(batch, "yso_dnn")?;
+
+        let agn_xgb = f64_column(batch, "agn_xgb")?;
+        let bis_xgb = f64_column(batch, "bis_xgb")?;
+        let blend_xgb = f64_column(batch, "blend_xgb")?;
+        let blher_xgb = f64_column(batch, "blher_xgb")?;
+        let blyr_xgb = f64_column(batch, "blyr_xgb")?;
+        let bogus_xgb = f64_column(batch, "bogus_xgb")?;
+        let bright_xgb = f64_column(batch, "bright_xgb")?;
+        let ceph_xgb = f64_column(batch, "ceph_xgb")?;
+        let ceph2_xgb = f64_column(batch, "ceph2_xgb")?;
+        let cv_xgb = f64_column(batch, "cv_xgb")?;
+        let dip_xgb = f64_column(batch, "dip_xgb")?;
+        let dp_xgb = f64_column(batch, "dp_xgb")?;
+        let dscu_xgb = f64_column(batch, "dscu_xgb")?;
+        let e_xgb = f64_column(batch, "e_xgb")?;
+        let ea_xgb = f64_column(batch, "ea_xgb")?;
+        let eb_xgb = f64_column(batch, "eb_xgb")?;
+        let el_xgb = f64_column(batch, "el_xgb")?;
+        let emsms_xgb = f64_column(batch, "emsms_xgb")?;
+        let ew_xgb = f64_column(batch, "ew_xgb")?;
+        let ext_xgb = f64_column(batch, "ext_xgb")?;
+        let fla_xgb = f64_column(batch, "fla_xgb")?;
+        let hp_xgb = f64_column(batch, "hp_xgb")?;
+        let i_xgb = f64_column(batch, "i_xgb")?;
+        let longt_xgb = f64_column(batch, "longt_xgb")?;
+        let lpv_xgb = f64_column(batch, "lpv_xgb")?;
+        let mir_xgb = f64_column(batch, "mir_xgb")?;
+        let mp_xgb = f64_column(batch, "mp_xgb")?;
+        let osarg_xgb = f64_column(batch, "osarg_xgb")?;
+        let pnp_xgb = f64_column(batch, "pnp_xgb")?;
+        let puls_xgb = f64_column(batch, "puls_xgb")?;
+        let rrab_xgb = f64_column(batch, "rrab_xgb")?;
+        let rrblz_xgb = f64_column(batch, "rrblz_xgb")?;
+        let rrc_xgb = f64_column(batch, "rrc_xgb")?;
+        let rrd_xgb = f64_column(batch, "rrd_xgb")?;
+        let rrlyr_xgb = f64_column(batch, "rrlyr_xgb")?;
+        let rscvn_xgb = f64_column(batch, "rscvn_xgb")?;
+        let saw_xgb = f64_column(batch, "saw_xgb")?;
+        let sin_xgb = f64_column(batch, "sin_xgb")?;
+        let srv_xgb = f64_column(batch, "srv_xgb")?;
+        let vnv_xgb = f64_column(batch, "vnv_xgb")?;
+        let wp_xgb = f64_column(batch, "wp_xgb")?;
+        let wuma_xgb = f64_column(batch, "wuma_xgb")?;
+        let wvir_xgb = f64_column(batch, "wvir_xgb")?;
+        let yso_xgb = f64_column(batch, "yso_xgb")?;
+
+        let to_i32 = |v: Option<f64>| v.map(|x| x.round() as i32);
+
+        let mut rows = Vec::with_capacity(batch.num_rows());
+        for row in 0..batch.num_rows() {
+            let (Some(id), Some(ra), Some(dec)) = (id[row], ra[row], dec[row]) else {
+                continue;
+            };
+            rows.push(Scope {
+                id,
+                gaia_edr3_id: gaia_edr3_id[row].filter(|&v| v != 0),
+                allwise_id: allwise_id[row].filter(|&v| v != 0),
+                ps1_dr1_id: ps1_dr1_id[row].filter(|&v| v != 0),
+                ra,
+                dec,
+                period: period[row],
+                field: to_i32(field[row]),
+                ccd: to_i32(ccd[row]),
+                quad: to_i32(quad[row]),
+                filter: to_i32(filter[row]),
+                agn_dnn: agn_dnn[row],
+                bis_dnn: bis_dnn[row],
+                blend_dnn: blend_dnn[row],
+                blher_dnn: blher_dnn[row],
+                blyr_dnn: blyr_dnn[row],
+                bogus_dnn: bogus_dnn[row],
+                bright_dnn: bright_dnn[row],
+                ceph_dnn: ceph_dnn[row],
+                ceph2_dnn: ceph2_dnn[row],
+                cv_dnn: cv_dnn[row],
+                dip_dnn: dip_dnn[row],
+                dp_dnn: dp_dnn[row],
+                dscu_dnn: dscu_dnn[row],
+                e_dnn: e_dnn[row],
+                ea_dnn: ea_dnn[row],
+                eb_dnn: eb_dnn[row],
+                el_dnn: el_dnn[row],
+                emsms_dnn: emsms_dnn[row],
+                ew_dnn: ew_dnn[row],
+                ext_dnn: ext_dnn[row],
+                fla_dnn: fla_dnn[row],
+                hp_dnn: hp_dnn[row],
+                i_dnn: i_dnn[row],
+                longt_dnn: longt_dnn[row],
+                lpv_dnn: lpv_dnn[row],
+                mir_dnn: mir_dnn[row],
+                mp_dnn: mp_dnn[row],
+                osarg_dnn: osarg_dnn[row],
+                pnp_dnn: pnp_dnn[row],
+                puls_dnn: puls_dnn[row],
+                rrab_dnn: rrab_dnn[row],
+                rrblz_dnn: rrblz_dnn[row],
+                rrc_dnn: rrc_dnn[row],
+                rrd_dnn: rrd_dnn[row],
+                rrlyr_dnn: rrlyr_dnn[row],
+                rscvn_dnn: rscvn_dnn[row],
+                saw_dnn: saw_dnn[row],
+                sin_dnn: sin_dnn[row],
+                srv_dnn: srv_dnn[row],
+                vnv_dnn: vnv_dnn[row],
+                wp_dnn: wp_dnn[row],
+                wuma_dnn: wuma_dnn[row],
+                wvir_dnn: wvir_dnn[row],
+                yso_dnn: yso_dnn[row],
+                agn_xgb: agn_xgb[row],
+                bis_xgb: bis_xgb[row],
+                blend_xgb: blend_xgb[row],
+                blher_xgb: blher_xgb[row],
+                blyr_xgb: blyr_xgb[row],
+                bogus_xgb: bogus_xgb[row],
+                bright_xgb: bright_xgb[row],
+                ceph_xgb: ceph_xgb[row],
+                ceph2_xgb: ceph2_xgb[row],
+                cv_xgb: cv_xgb[row],
+                dip_xgb: dip_xgb[row],
+                dp_xgb: dp_xgb[row],
+                dscu_xgb: dscu_xgb[row],
+                e_xgb: e_xgb[row],
+                ea_xgb: ea_xgb[row],
+                eb_xgb: eb_xgb[row],
+                el_xgb: el_xgb[row],
+                emsms_xgb: emsms_xgb[row],
+                ew_xgb: ew_xgb[row],
+                ext_xgb: ext_xgb[row],
+                fla_xgb: fla_xgb[row],
+                hp_xgb: hp_xgb[row],
+                i_xgb: i_xgb[row],
+                longt_xgb: longt_xgb[row],
+                lpv_xgb: lpv_xgb[row],
+                mir_xgb: mir_xgb[row],
+                mp_xgb: mp_xgb[row],
+                osarg_xgb: osarg_xgb[row],
+                pnp_xgb: pnp_xgb[row],
+                puls_xgb: puls_xgb[row],
+                rrab_xgb: rrab_xgb[row],
+                rrblz_xgb: rrblz_xgb[row],
+                rrc_xgb: rrc_xgb[row],
+                rrd_xgb: rrd_xgb[row],
+                rrlyr_xgb: rrlyr_xgb[row],
+                rscvn_xgb: rscvn_xgb[row],
+                saw_xgb: saw_xgb[row],
+                sin_xgb: sin_xgb[row],
+                srv_xgb: srv_xgb[row],
+                vnv_xgb: vnv_xgb[row],
+                wp_xgb: wp_xgb[row],
+                wuma_xgb: wuma_xgb[row],
+                wvir_xgb: wvir_xgb[row],
+                yso_xgb: yso_xgb[row],
+            });
+        }
+        Ok(rows)
+    }
+}
+
+impl HasCoordinates for Scope {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2261,7 +2837,7 @@ mod tests {
     }
 
     #[test]
-    fn high_energy_documents_have_every_key_their_crossmatch_projects() {
+    fn documents_have_every_key_their_crossmatch_projects() {
         use crate::catalogs::arrow::FromRecordBatch;
         use mongodb::bson::Document;
 
@@ -2401,6 +2977,50 @@ mod tests {
                     ],
                 )),
             ),
+            (
+                "Euclid_DR1_SPE",
+                first::<EuclidSpe>(one_row(
+                    &["object_id"],
+                    &[
+                        "ra",
+                        "dec",
+                        "spe_star_prob",
+                        "spe_gal_prob",
+                        "spe_qso_prob",
+                        "spe_z",
+                        "spe_z_err",
+                        "spe_z_prob",
+                        "spe_z_rel",
+                    ],
+                    &["survey", "spe_class", "spe_subclass"],
+                )),
+            ),
+            (
+                "Euclid_DR1_PHZ",
+                first::<EuclidPhz>(one_row(
+                    &["object_id", "phz_classification", "phz_flags"],
+                    &[
+                        "ra",
+                        "dec",
+                        "phz_median",
+                        "phz_70_int_1",
+                        "phz_70_int_2",
+                        "phz_90_int_1",
+                        "phz_90_int_2",
+                        "phz_mode_1",
+                        "phz_mode_1_area",
+                        "phz_mode_2",
+                        "phz_mode_2_area",
+                        "phz_weight",
+                        "best_chi2",
+                        "flux_vis_unif",
+                        "flux_y_unif",
+                        "flux_j_unif",
+                        "flux_h_unif",
+                    ],
+                    &["survey"],
+                )),
+            ),
         ];
 
         let config =
@@ -2463,5 +3083,151 @@ mod tests {
             "these record types do not serialize an _id, so a resumed ingest \
              would duplicate every row: {missing:?}"
         );
+    }
+
+    #[test]
+    fn regalade_reads_the_column_types_the_fits_conversion_writes() {
+        use ::arrow::array::{ArrayRef, Float32Array, Int32Array, Int64Array, RecordBatch};
+        use ::arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        use crate::catalogs::arrow::FromRecordBatch;
+
+        let mut fields = vec![
+            Field::new("row", DataType::Int64, false),
+            Field::new("ref_z_in", DataType::Int32, false),
+        ];
+        let mut columns: Vec<ArrayRef> = vec![
+            Arc::new(Int64Array::from(vec![71_480_000, 71_480_001])),
+            Arc::new(Int32Array::from(vec![4, 15])),
+        ];
+        for name in ["gal_ra", "gal_dec", "D", "z", "R1", "logM"] {
+            fields.push(Field::new(name, DataType::Float32, true));
+            // FITS has no null, so a missing stellar mass arrives as NaN.
+            let missing = if name == "logM" { f32::NAN } else { 2.5 };
+            columns.push(Arc::new(Float32Array::from(vec![missing, 2.5])));
+        }
+        let batch =
+            RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("valid batch");
+
+        let rows = Regalade::from_batch(&batch).expect("every column is present");
+        assert_eq!(rows.len(), 2, "both rows of a duplicate are kept");
+        let doc = mongodb::bson::to_document(&rows[0]).expect("serializes");
+        assert_eq!(doc.get_i64("_id").unwrap(), 71_480_000);
+        assert_eq!(doc.get_f64("ra").unwrap(), 2.5);
+        assert_eq!(doc.get_f64("D").unwrap(), 2.5);
+        assert_eq!(doc.get_f64("R1").unwrap(), 2.5);
+        assert_eq!(doc.get_i64("ref_z_in").unwrap(), 4);
+        assert!(!doc.contains_key("logM"));
+        assert!(!doc.contains_key("row") && !doc.contains_key("gal_ra"));
+    }
+
+    const SCOPE_CLASSES: &[&str] = &[
+        "agn", "bis", "blend", "blher", "blyr", "bogus", "bright", "ceph", "ceph2", "cv", "dip",
+        "dp", "dscu", "e", "ea", "eb", "el", "emsms", "ew", "ext", "fla", "hp", "i", "longt",
+        "lpv", "mir", "mp", "osarg", "pnp", "puls", "rrab", "rrblz", "rrc", "rrd", "rrlyr",
+        "rscvn", "saw", "sin", "srv", "vnv", "wp", "wuma", "wvir", "yso",
+    ];
+
+    fn scope_batch(int_meta: bool, null_cols: &[&str]) -> ::arrow::array::RecordBatch {
+        use ::arrow::array::{ArrayRef, Float64Array, Int64Array, RecordBatch};
+        use ::arrow::datatypes::{DataType, Field, Schema};
+        use std::sync::Arc;
+
+        let mut fields = Vec::with_capacity(99);
+        let mut columns: Vec<ArrayRef> = Vec::with_capacity(99);
+
+        for (name, val) in [
+            ("_id", 10245001000003_i64),
+            ("Gaia_EDR3___id", 5023215495374808192_i64),
+            ("AllWISE___id", 260030301351059008_i64),
+            ("PS1_DR1___id", 0_i64),
+        ] {
+            let v = (!null_cols.contains(&name)).then_some(val);
+            fields.push(Field::new(name, DataType::Int64, true));
+            columns.push(Arc::new(Int64Array::from(vec![v])));
+        }
+
+        for (name, val) in [
+            ("ra", 25.5850811),
+            ("dec", -29.602603),
+            ("period", 0.04339247),
+        ] {
+            let v = (!null_cols.contains(&name)).then_some(val);
+            fields.push(Field::new(name, DataType::Float64, true));
+            columns.push(Arc::new(Float64Array::from(vec![v])));
+        }
+
+        for (name, val) in [("field", 245_i64), ("ccd", 10), ("quad", 1), ("filter", 2)] {
+            if int_meta {
+                let v = (!null_cols.contains(&name)).then_some(val);
+                fields.push(Field::new(name, DataType::Int64, true));
+                columns.push(Arc::new(Int64Array::from(vec![v])));
+            } else {
+                let v = (!null_cols.contains(&name)).then_some(val as f64);
+                fields.push(Field::new(name, DataType::Float64, true));
+                columns.push(Arc::new(Float64Array::from(vec![v])));
+            }
+        }
+
+        for suffix in ["dnn", "xgb"] {
+            for class in SCOPE_CLASSES {
+                let name = format!("{class}_{suffix}");
+                let val = if name == "vnv_dnn" {
+                    0.93
+                } else if name == "vnv_xgb" {
+                    0.87
+                } else {
+                    0.0
+                };
+                let v = (!null_cols.contains(&name.as_str())).then_some(val);
+                fields.push(Field::new(name, DataType::Float64, true));
+                columns.push(Arc::new(Float64Array::from(vec![v])));
+            }
+        }
+
+        RecordBatch::try_new(Arc::new(Schema::new(fields)), columns).expect("valid batch")
+    }
+
+    #[test]
+    fn scope_serializes_the_published_fields_and_drops_zero_ids() {
+        use crate::catalogs::arrow::FromRecordBatch;
+
+        for int_meta in [false, true] {
+            let rows = Scope::from_batch(&scope_batch(int_meta, &[])).expect("parses");
+            assert_eq!(rows.len(), 1);
+            let doc = mongodb::bson::to_document(&rows[0]).expect("serializes");
+            assert_eq!(doc.len(), 98);
+            assert_eq!(doc.get_i64("_id").ok(), Some(10245001000003));
+            assert_eq!(
+                doc.get_i64("Gaia_EDR3___id").ok(),
+                Some(5023215495374808192)
+            );
+            assert!(!doc.contains_key("PS1_DR1___id"));
+            assert_eq!(doc.get_i32("field").ok(), Some(245));
+            assert_eq!(doc.get_i32("filter").ok(), Some(2));
+            assert_eq!(doc.get_f64("vnv_dnn").ok(), Some(0.93));
+            assert_eq!(doc.get_f64("vnv_xgb").ok(), Some(0.87));
+            assert_eq!(doc.get_f64("agn_dnn").ok(), Some(0.0));
+            assert_eq!(doc.get_f64("yso_xgb").ok(), Some(0.0));
+        }
+    }
+
+    #[test]
+    fn scope_skips_rows_without_id_or_position_and_omits_null_scores() {
+        use crate::catalogs::arrow::FromRecordBatch;
+
+        for required in ["_id", "ra", "dec"] {
+            let rows = Scope::from_batch(&scope_batch(false, &[required])).expect("parses");
+            assert!(rows.is_empty(), "row without {required} should be skipped");
+        }
+
+        let rows = Scope::from_batch(&scope_batch(false, &["period", "field", "vnv_xgb"]))
+            .expect("parses");
+        let doc = mongodb::bson::to_document(&rows[0]).expect("serializes");
+        assert!(!doc.contains_key("period"));
+        assert!(!doc.contains_key("field"));
+        assert!(!doc.contains_key("vnv_xgb"));
+        assert_eq!(doc.get_f64("vnv_dnn").ok(), Some(0.93));
     }
 }
