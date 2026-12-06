@@ -82,13 +82,13 @@ pub const ZTF_MODELS: &[ModelFile] = &[
 pub const DERIVATIONS: &[(&str, u32)] = &[
     // photstats and multisurvey_photstats.
     ("photstats", 2),
-    ("sso", 3),
+    ("sso", 4),
     // rock, star, near_brightstar and stationary.
-    ("crossmatch_flags", 3),
+    ("crossmatch_flags", 4),
     ("detection_history", 2),
     ("variability", 1),
     // hosted, best_host. Also bump when the DLR scoring parameters change: hosts are rewritten in place.
-    ("host_association", 8),
+    ("host_association", 9),
     // applecider_fusion, applecider_outputs and fusion_embedding.
     ("applecider_postprocess", 2),
     // arnett_fit and thermal_fit.
