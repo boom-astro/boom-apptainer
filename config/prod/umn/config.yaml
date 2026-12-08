@@ -248,7 +248,7 @@ workers:
   decam:
     command_interval: 500
     alert:
-      n_workers: 1
+      n_workers: 3
     enrichment:
       n_workers: 1
     filter:
@@ -414,7 +414,7 @@ host_galaxy:
   isophote_mag: 25.0 # puts Legacy R_e on the NED-LVS D25 scale
   ps1_catalog: PS1_DR2 # host photometry fallback, queried at the host's position
   photometry_match_arcsec: 2.0
-  stellar_mass_catalog: null # logM of the best host, queried at its center
+  stellar_mass_catalog: REGALADE_v2 # logM of the best host when its Legacy photometry gives none
   ps1_fallback: {}
 # Moving-object discovery, run once each ZTF night is over by the linker-ztf
 # service, which deploys with the rest of the prod profile.
@@ -435,6 +435,7 @@ linker:
   # instead of 0.5 runs four times faster but links a quarter fewer faint objects.
   lsst_min_reliability: 0.5
   surveys: [ztf, lsst, decam, winter] # linked together, any of ztf, lsst, decam, winter
+  itf: false # also link the MPC's Isolated Tracklet File, from mpc_obs_sbn
   link: true # link tracklets across nights
   thor: true # recover objects seen once a night
   # Store known objects under their MPC designation, as recoveries rather
@@ -561,6 +562,9 @@ crossmatch:
         tMASSphot: 1
         Mstar: 1
         Mstar_unc: 1
+        SFR_W4: 1
+        SFR_hybrid: 1
+        ET_flag: 1
         Diam: 1
         Diam_ba: 1
         Diam_pa: 1
@@ -770,6 +774,8 @@ crossmatch:
         nobs_i: 1
         nobs_z: 1
         flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
         fracflux_w1: 1
     LSDR9:
       radius: 30.0
@@ -810,6 +816,9 @@ crossmatch:
         nobs_g: 1
         nobs_r: 1
         nobs_z: 1
+        flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
     AllWISE:
       radius: 2.0
       use_distance: false
@@ -825,8 +834,36 @@ crossmatch:
     5XMM_DR15: null
     2SXPS: null
     4FGL_DR4: null
-    Euclid_DR1_SPE: null
-    Euclid_DR1_PHZ: null
+    Euclid_DR1_SPE:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        spe_class: 1
+        spe_z: 1
+        spe_z_err: 1
+        spe_z_prob: 1
+        spe_subclass: 1
+        spe_gal_prob: 1
+        spe_qso_prob: 1
+    Euclid_DR1_PHZ:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        phz_median: 1
+        phz_70_int_1: 1
+        phz_70_int_2: 1
+        phz_classification: 1
+        phz_weight: 1
+        flux_vis_unif: 1
+    NED_ObjectDir: null
   lsst:
     LSPSC:
       radius: 30.0 # 30 arcseconds
@@ -901,6 +938,9 @@ crossmatch:
         tMASSphot: 1
         Mstar: 1
         Mstar_unc: 1
+        SFR_W4: 1
+        SFR_hybrid: 1
+        ET_flag: 1
         Diam: 1
         Diam_ba: 1
         Diam_pa: 1
@@ -1110,6 +1150,8 @@ crossmatch:
         nobs_i: 1
         nobs_z: 1
         flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
         fracflux_w1: 1
     LSDR9:
       radius: 30.0
@@ -1150,6 +1192,9 @@ crossmatch:
         nobs_g: 1
         nobs_r: 1
         nobs_z: 1
+        flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
     AllWISE:
       radius: 2.0
       use_distance: false
@@ -1165,8 +1210,36 @@ crossmatch:
     5XMM_DR15: null
     2SXPS: null
     4FGL_DR4: null
-    Euclid_DR1_SPE: null
-    Euclid_DR1_PHZ: null
+    Euclid_DR1_SPE:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        spe_class: 1
+        spe_z: 1
+        spe_z_err: 1
+        spe_z_prob: 1
+        spe_subclass: 1
+        spe_gal_prob: 1
+        spe_qso_prob: 1
+    Euclid_DR1_PHZ:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        phz_median: 1
+        phz_70_int_1: 1
+        phz_70_int_2: 1
+        phz_classification: 1
+        phz_weight: 1
+        flux_vis_unif: 1
+    NED_ObjectDir: null
   decam:
     LSPSC:
       radius: 30.0 # 30 arcseconds
@@ -1241,6 +1314,9 @@ crossmatch:
         tMASSphot: 1
         Mstar: 1
         Mstar_unc: 1
+        SFR_W4: 1
+        SFR_hybrid: 1
+        ET_flag: 1
         Diam: 1
         Diam_ba: 1
         Diam_pa: 1
@@ -1450,6 +1526,8 @@ crossmatch:
         nobs_i: 1
         nobs_z: 1
         flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
         fracflux_w1: 1
     LSDR9:
       radius: 30.0
@@ -1490,6 +1568,9 @@ crossmatch:
         nobs_g: 1
         nobs_r: 1
         nobs_z: 1
+        flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
     AllWISE:
       radius: 2.0
       use_distance: false
@@ -1505,8 +1586,36 @@ crossmatch:
     5XMM_DR15: null
     2SXPS: null
     4FGL_DR4: null
-    Euclid_DR1_SPE: null
-    Euclid_DR1_PHZ: null
+    Euclid_DR1_SPE:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        spe_class: 1
+        spe_z: 1
+        spe_z_err: 1
+        spe_z_prob: 1
+        spe_subclass: 1
+        spe_gal_prob: 1
+        spe_qso_prob: 1
+    Euclid_DR1_PHZ:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        phz_median: 1
+        phz_70_int_1: 1
+        phz_70_int_2: 1
+        phz_classification: 1
+        phz_weight: 1
+        flux_vis_unif: 1
+    NED_ObjectDir: null
   argus: {}
   roman:
     LSPSC:
@@ -1846,8 +1955,36 @@ crossmatch:
     5XMM_DR15: null
     2SXPS: null
     4FGL_DR4: null
-    Euclid_DR1_SPE: null
-    Euclid_DR1_PHZ: null
+    Euclid_DR1_SPE:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        spe_class: 1
+        spe_z: 1
+        spe_z_err: 1
+        spe_z_prob: 1
+        spe_subclass: 1
+        spe_gal_prob: 1
+        spe_qso_prob: 1
+    Euclid_DR1_PHZ:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        phz_median: 1
+        phz_70_int_1: 1
+        phz_70_int_2: 1
+        phz_classification: 1
+        phz_weight: 1
+        flux_vis_unif: 1
+    NED_ObjectDir: null
   winter:
     Gaia_DR3:
       radius: 2.0 # 2 arcseconds
@@ -1912,6 +2049,9 @@ crossmatch:
         tMASSphot: 1
         Mstar: 1
         Mstar_unc: 1
+        SFR_W4: 1
+        SFR_hybrid: 1
+        ET_flag: 1
         Diam: 1
         Diam_ba: 1
         Diam_pa: 1
@@ -2121,6 +2261,8 @@ crossmatch:
         nobs_i: 1
         nobs_z: 1
         flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
         fracflux_w1: 1
     LSDR9:
       radius: 30.0
@@ -2161,6 +2303,9 @@ crossmatch:
         nobs_g: 1
         nobs_r: 1
         nobs_z: 1
+        flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
     AllWISE:
       radius: 2.0
       use_distance: false
@@ -2176,8 +2321,36 @@ crossmatch:
     5XMM_DR15: null
     2SXPS: null
     4FGL_DR4: null
-    Euclid_DR1_SPE: null
-    Euclid_DR1_PHZ: null
+    Euclid_DR1_SPE:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        spe_class: 1
+        spe_z: 1
+        spe_z_err: 1
+        spe_z_prob: 1
+        spe_subclass: 1
+        spe_gal_prob: 1
+        spe_qso_prob: 1
+    Euclid_DR1_PHZ:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        phz_median: 1
+        phz_70_int_1: 1
+        phz_70_int_2: 1
+        phz_classification: 1
+        phz_weight: 1
+        flux_vis_unif: 1
+    NED_ObjectDir: null
     watchlist_wtp:
       radius: 2.75 # 2.75 arcseconds, one WISE pixel
       use_distance: false
@@ -2266,6 +2439,9 @@ crossmatch:
         tMASSphot: 1
         Mstar: 1
         Mstar_unc: 1
+        SFR_W4: 1
+        SFR_hybrid: 1
+        ET_flag: 1
         Diam: 1
         Diam_ba: 1
         Diam_pa: 1
@@ -2475,6 +2651,8 @@ crossmatch:
         nobs_i: 1
         nobs_z: 1
         flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
         fracflux_w1: 1
     LSDR9:
       radius: 30.0
@@ -2515,6 +2693,9 @@ crossmatch:
         nobs_g: 1
         nobs_r: 1
         nobs_z: 1
+        flux_ivar_w1: 1
+        flux_ivar_w2: 1
+        flux_ivar_w3: 1
     AllWISE:
       radius: 3.0
       use_distance: false
@@ -2530,8 +2711,36 @@ crossmatch:
     5XMM_DR15: null
     2SXPS: null
     4FGL_DR4: null
-    Euclid_DR1_SPE: null
-    Euclid_DR1_PHZ: null
+    Euclid_DR1_SPE:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        spe_class: 1
+        spe_z: 1
+        spe_z_err: 1
+        spe_z_prob: 1
+        spe_subclass: 1
+        spe_gal_prob: 1
+        spe_qso_prob: 1
+    Euclid_DR1_PHZ:
+      radius: 4.0 # 4 arcseconds, about 30 kpc at z 1-2
+      use_distance: false
+      projection:
+        _id: 1
+        ra: 1
+        dec: 1
+        survey: 1
+        phz_median: 1
+        phz_70_int_1: 1
+        phz_70_int_2: 1
+        phz_classification: 1
+        phz_weight: 1
+        flux_vis_unif: 1
+    NED_ObjectDir: null
   fritz:
     Gaia_DR3:
       radius: 1.5 # fibre and slit positions are good to about 1.5 arcseconds

@@ -188,6 +188,18 @@ pub struct Ned {
     /// 2MASS photometry provenance, e.g. "2MASX"; empty when no 2MASS match.
     #[serde(rename(serialize = "tMASSphot"))]
     pub tmass_phot: String,
+    /// SFRs in solar masses per year: W4 alone, and FUV+W4 where both exist.
+    #[serde(rename(serialize = "SFR_W4"))]
+    pub sfr_w4: Option<f64>,
+    #[serde(rename(serialize = "SFR_W4_unc"))]
+    pub sfr_w4_unc: Option<f64>,
+    #[serde(rename(serialize = "SFR_hybrid"))]
+    pub sfr_hybrid: Option<f64>,
+    #[serde(rename(serialize = "SFR_hybrid_unc"))]
+    pub sfr_hybrid_unc: Option<f64>,
+    /// Early-type colors, where NED-LVS warns both SFRs are overestimated.
+    #[serde(rename(serialize = "ET_flag"))]
+    pub et_flag: Option<bool>,
     #[serde(rename(serialize = "Mstar"))]
     pub m_star: Option<f64>,
     #[serde(rename(serialize = "Mstar_unc"))]
@@ -230,6 +242,11 @@ impl super::arrow::FromRecordBatch for Ned {
         let m_ks = f64_column(batch, "m_Ks")?;
         let m_ks_unc = f64_column(batch, "m_Ks_unc")?;
         let tmass_phot = string_column(batch, "tMASSphot")?;
+        let sfr_w4 = f64_column(batch, "SFR_W4")?;
+        let sfr_w4_unc = f64_column(batch, "SFR_W4_unc")?;
+        let sfr_hybrid = f64_column(batch, "SFR_hybrid")?;
+        let sfr_hybrid_unc = f64_column(batch, "SFR_hybrid_unc")?;
+        let et_flag = bool_column(batch, "ET_flag")?;
         let m_star = f64_column(batch, "Mstar")?;
         let m_star_unc = f64_column(batch, "Mstar_unc")?;
         let ml_ratio = f64_column(batch, "MLratio")?;
@@ -270,6 +287,11 @@ impl super::arrow::FromRecordBatch for Ned {
                 m_ks: m_ks[i],
                 m_ks_unc: m_ks_unc[i],
                 tmass_phot: tmass_phot[i].clone().unwrap_or_default(),
+                sfr_w4: sfr_w4[i],
+                sfr_w4_unc: sfr_w4_unc[i],
+                sfr_hybrid: sfr_hybrid[i],
+                sfr_hybrid_unc: sfr_hybrid_unc[i],
+                et_flag: et_flag[i],
                 m_star: m_star[i],
                 m_star_unc: m_star_unc[i],
                 ml_ratio: ml_ratio[i],
@@ -2687,6 +2709,64 @@ impl super::arrow::FromRecordBatch for Scope {
 
 impl HasCoordinates for Scope {}
 
+#[serde_with::skip_serializing_none]
+#[derive(Debug, Serialize, Deserialize)]
+pub struct NedObjectDir {
+    #[serde(rename(serialize = "_id"))]
+    pub prefname: String,
+    pub ra: f64,
+    pub dec: f64,
+    pub ptype: Option<String>,
+    pub z: Option<f64>,
+    pub zunc: Option<f64>,
+    pub zflag: Option<String>,
+    pub z_bibcode: Option<String>,
+    pub uncmaja: Option<f64>,
+    pub n_ref: Option<i64>,
+}
+
+impl super::arrow::FromRecordBatch for NedObjectDir {
+    fn from_batch(
+        batch: &::arrow::array::RecordBatch,
+    ) -> Result<Vec<Self>, super::arrow::ColumnError> {
+        use super::arrow::{f64_column, i64_column, string_column};
+
+        let prefname = string_column(batch, "prefname")?;
+        let ra = f64_column(batch, "ra")?;
+        let dec = f64_column(batch, "dec")?;
+        let ptype = string_column(batch, "ptype")?;
+        let z = f64_column(batch, "z")?;
+        let zunc = f64_column(batch, "zunc")?;
+        let zflag = string_column(batch, "zflag")?;
+        let z_bibcode = string_column(batch, "z_bibcode")?;
+        let uncmaja = f64_column(batch, "uncmaja")?;
+        let n_ref = i64_column(batch, "n_ref")?;
+        let text = |v: &Option<String>| v.clone().filter(|s| !s.is_empty());
+
+        let mut rows = Vec::with_capacity(batch.num_rows());
+        for i in 0..batch.num_rows() {
+            let (Some(prefname), Some(ra), Some(dec)) = (text(&prefname[i]), ra[i], dec[i]) else {
+                continue;
+            };
+            rows.push(NedObjectDir {
+                prefname,
+                ra,
+                dec,
+                ptype: text(&ptype[i]),
+                z: z[i],
+                zunc: zunc[i],
+                zflag: text(&zflag[i]),
+                z_bibcode: text(&z_bibcode[i]),
+                uncmaja: uncmaja[i],
+                n_ref: n_ref[i],
+            });
+        }
+        Ok(rows)
+    }
+}
+
+impl HasCoordinates for NedObjectDir {}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2851,6 +2931,8 @@ mod tests {
         assert_eq!(doc.get("z"), Some(&mongodb::bson::Bson::Null));
         assert!(doc.contains_key("DistMpc"));
         assert!(doc.contains_key("Diam_ba"));
+        assert_eq!(doc.get("SFR_hybrid"), Some(&mongodb::bson::Bson::Null));
+        assert_eq!(doc.get("ET_flag"), Some(&mongodb::bson::Bson::Null));
     }
 
     #[test]
