@@ -142,14 +142,16 @@ pub struct StoredTrack {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rms_ratio: Option<f64>,
     /// Reasons to look again before believing the track: `to_confirm`,
-    /// `photometry` or `long_gap`. Nothing is dropped for them. Absent on
-    /// tracks written before it.
+    /// `photometry`, `long_gap` or `unseen`. Nothing is dropped for them. Absent
+    /// on tracks written before it.
     #[serde(default)]
     pub flags: Vec<String>,
     /// Spread of the nightly median magnitudes, reduced under the stored orbit
     /// and taken to V.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mag_spread: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ztf_images: Option<ZtfImages>,
     pub n_detections: i32,
     pub n_nights: i32,
     pub arc_days: f64,
@@ -173,14 +175,22 @@ pub struct StoredTrack {
     pub orbit: Option<StoredOrbit>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub neo_score: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trail_angle_offset_sigma: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub itf: Vec<ItfObservation>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct ZtfImages {
+    pub expected: i32,
+    pub seen: i32,
 }
 
 /// Kept beside a track's members, since no alert carries it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ItfObservation {
-    /// `_id` in `mpc_obs_sbn`.
+    /// `_id` in `mpc_obs_sbn`, or a CSS detection's own id, which is negative.
     pub id: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trksub: Option<String>,
@@ -201,7 +211,11 @@ impl ItfObservation {
 
     pub fn detection(&self) -> Detection {
         Detection {
-            id: itf_detection_id(self.id),
+            id: if self.id < 0 {
+                self.id
+            } else {
+                itf_detection_id(self.id)
+            },
             jd: self.jd,
             ra: self.ra,
             dec: self.dec,
@@ -270,6 +284,8 @@ pub struct AlertTrack {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
     pub near_planet: Option<String>,
+    #[serde(default)]
+    pub flags: Vec<String>,
 }
 
 impl From<&StoredTrack> for AlertTrack {
@@ -285,6 +301,7 @@ impl From<&StoredTrack> for AlertTrack {
             designation: t.designation.clone(),
             kind: t.kind.clone(),
             near_planet: t.near_planet.clone(),
+            flags: t.flags.clone(),
         }
     }
 }
@@ -467,12 +484,22 @@ pub fn observed(members: &[Member], epochs: &[f64], itf: &[ItfObservation]) -> V
         .collect()
 }
 
+pub fn within_reach(own: &[f64], jd: f64) -> bool {
+    let nights: HashSet<i64> = own.iter().map(|&j| night_at(j, None)).collect();
+    let (first, last) = own
+        .iter()
+        .fold((f64::MAX, f64::MIN), |(lo, hi), &j| (lo.min(j), hi.max(j)));
+    let arc = last - first;
+    nights.len() >= 2 && (first - arc..=last + arc).contains(&jd)
+}
+
 /// Flag for a track whose detections cannot pin an orbit down.
 pub const TO_CONFIRM: &str = "to_confirm";
 /// Flag for a track whose nights disagree on the brightness of one object.
 pub const PHOTOMETRY: &str = "photometry";
 /// Flag for a track bridging a long gap without the residual to back it.
 pub const LONG_GAP: &str = "long_gap";
+pub const UNSEEN: &str = "unseen";
 
 pub const MAX_TWO_NIGHT_RMS_RATIO: f64 = 3.0;
 pub const MAX_TWO_NIGHT_MAG_SPREAD: f64 = 1.0;
@@ -484,6 +511,8 @@ const FLAGGED_MAG_SPREAD: f64 = 2.0;
 const LONG_GAP_DAYS: f64 = 30.0;
 const LONG_GAP_MAX_RMS_RATIO: f64 = 5.0;
 const LONE_NIGHT_GAP_DAYS: f64 = 90.0;
+const MIN_EXPECTED_IMAGES: i32 = 5;
+const MAX_SEEN_FRACTION: f64 = 0.3;
 
 pub fn constrained(observed: &[Observed]) -> bool {
     let mut per_night: HashMap<i64, usize> = HashMap::new();
@@ -491,7 +520,8 @@ pub fn constrained(observed: &[Observed]) -> bool {
         *per_night.entry(night_at(*jd, site.as_ref())).or_default() += 1;
     }
     let pairs = per_night.values().filter(|&&n| n >= 2).count();
-    per_night.len() >= 4 || (per_night.len() >= 3 && pairs >= 2)
+    let nights = per_night.len();
+    nights >= 6 || (nights >= 4 && pairs >= 1) || (nights >= 3 && pairs >= 2)
 }
 
 fn longest_gap(jds: &[f64]) -> f64 {
@@ -517,6 +547,7 @@ pub fn track_flags(
     observed: &[Observed],
     rms_ratio: Option<f64>,
     mag_spread: Option<f64>,
+    ztf_images: Option<ZtfImages>,
 ) -> Vec<String> {
     let jds: Vec<f64> = observed.iter().map(|(_, jd)| *jd).collect();
     let mut flags = Vec::new();
@@ -530,6 +561,12 @@ pub fn track_flags(
         rms_ratio.is_some_and(|r| r > LONG_GAP_MAX_RMS_RATIO) && longest_gap(&jds) > LONG_GAP_DAYS;
     if loose || lone_night_across_gap(observed) {
         flags.push(LONG_GAP.to_string());
+    }
+    if ztf_images.is_some_and(|i| {
+        i.expected >= MIN_EXPECTED_IMAGES
+            && f64::from(i.seen) < MAX_SEEN_FRACTION * f64::from(i.expected)
+    }) {
+        flags.push(UNSEEN.to_string());
     }
     flags
 }
@@ -733,10 +770,12 @@ pub struct UpsertPlan {
     pub orbit: Option<StoredOrbit>,
     pub seeds: Vec<(StoredOrbit, Option<f64>)>,
     pub mag_spread: Option<f64>,
+    pub ztf_images: Option<ZtfImages>,
     pub designation: Option<String>,
     pub kind: Option<String>,
     pub near_planet: Option<String>,
     pub neo_score: Option<f64>,
+    pub trail_angle_offset_sigma: Option<f64>,
     /// Ids a merge would absorb and then delete.
     pub superseded: Vec<String>,
     /// Detections dropped because another track already owns them.
@@ -768,6 +807,41 @@ impl UpsertPlan {
             .map(|(rms, expected)| rms / expected)
     }
 
+    pub fn within_own_reach(self) -> (Self, bool) {
+        let itf: Vec<ItfObservation> = self
+            .itf
+            .iter()
+            .filter(|o| within_reach(&self.epochs, o.jd))
+            .cloned()
+            .collect();
+        if itf.len() == self.itf.len() {
+            return (self, false);
+        }
+        let (n_detections, n_nights, arc_days, first_jd, last_jd) =
+            summarise(&observed(&self.members, &self.epochs, &itf));
+        let plan = UpsertPlan {
+            itf,
+            n_detections,
+            n_nights,
+            arc_days,
+            first_jd,
+            last_jd,
+            unchanged_since: None,
+            ..self
+        };
+        (plan, true)
+    }
+
+    pub fn without_fit(self) -> Self {
+        UpsertPlan {
+            bound_fit: None,
+            bound_fit_residual_arcsec: None,
+            bound_fit_detections: None,
+            orbit: None,
+            ..self
+        }
+    }
+
     pub fn with_kind(mut self, kind: &str) -> Self {
         if self.kind.as_deref() != Some(kind) {
             self.kind = Some(kind.to_string());
@@ -779,6 +853,14 @@ impl UpsertPlan {
     pub fn with_neo_score(mut self, score: f64) -> Self {
         if self.neo_score != Some(score) {
             self.neo_score = Some(score);
+            self.unchanged_since = None;
+        }
+        self
+    }
+
+    pub fn with_trail_angle_offset_sigma(mut self, sigma: f64) -> Self {
+        if self.trail_angle_offset_sigma != Some(sigma) {
+            self.trail_angle_offset_sigma = Some(sigma);
             self.unchanged_since = None;
         }
         self
@@ -838,10 +920,12 @@ impl From<StoredTrack> for UpsertPlan {
             orbit: track.orbit,
             seeds: Vec::new(),
             mag_spread: track.mag_spread,
+            ztf_images: track.ztf_images,
             designation: track.designation,
             kind: track.kind,
             near_planet: track.near_planet,
             neo_score: track.neo_score,
+            trail_angle_offset_sigma: track.trail_angle_offset_sigma,
             superseded: Vec::new(),
             contested: Vec::new(),
             dropped: Vec::new(),
@@ -909,6 +993,12 @@ pub async fn plan_upsert(
             .iter()
             .find(|t| &&t.id == a)
             .and_then(|t| t.neo_score)
+    });
+    let trail_angle_offset_sigma = absorbed.iter().find_map(|a| {
+        existing
+            .iter()
+            .find(|t| &&t.id == a)
+            .and_then(|t| t.trail_angle_offset_sigma)
     });
     let mut owned_elsewhere: HashSet<Member> = HashSet::new();
     let mut itf_elsewhere: HashSet<i64> = HashSet::new();
@@ -1025,10 +1115,12 @@ pub async fn plan_upsert(
         orbit,
         seeds,
         mag_spread: None,
+        ztf_images: None,
         designation,
         kind,
         near_planet,
         neo_score,
+        trail_angle_offset_sigma,
         superseded,
         contested,
         dropped: Vec::new(),
@@ -1052,6 +1144,7 @@ pub async fn commit_upsert(
         &observed(&plan.members, &plan.epochs, &plan.itf),
         rms_ratio,
         plan.mag_spread,
+        plan.ztf_images,
     );
     let (member_surveys, members): (Vec<Survey>, Vec<i64>) = plan.members.into_iter().unzip();
     let stored = StoredTrack {
@@ -1066,6 +1159,7 @@ pub async fn commit_upsert(
         rms_ratio,
         flags,
         mag_spread: plan.mag_spread,
+        ztf_images: plan.ztf_images,
         n_detections: plan.n_detections,
         n_nights: plan.n_nights,
         arc_days: plan.arc_days,
@@ -1076,6 +1170,7 @@ pub async fn commit_upsert(
         near_planet: plan.near_planet,
         orbit: plan.orbit,
         neo_score: plan.neo_score,
+        trail_angle_offset_sigma: plan.trail_angle_offset_sigma,
         itf: plan.itf,
         updated_at: plan
             .unchanged_since
@@ -1252,10 +1347,12 @@ pub fn restrict_to(track: &StoredTrack, keep: &HashSet<Member>) -> Option<Stored
     let observations = observed(&kept, &epochs, &track.itf);
     let (n_detections, n_nights, arc_days, first_jd, last_jd) = summarise(&observations);
     let orbit = track.orbit.filter(|_| kept.len() == track.members.len());
-    let flags = track_flags(&observations, track.rms_ratio, track.mag_spread);
+    let ztf_images = track.ztf_images.filter(|_| orbit.is_some());
+    let flags = track_flags(&observations, track.rms_ratio, track.mag_spread, ztf_images);
     let (member_surveys, members): (Vec<Survey>, Vec<i64>) = kept.into_iter().unzip();
     Some(StoredTrack {
         orbit,
+        ztf_images,
         flags,
         members,
         member_surveys,
@@ -1413,6 +1510,7 @@ pub(crate) mod tests {
             rms_ratio: None,
             flags: Vec::new(),
             mag_spread: None,
+            ztf_images: None,
             n_detections: members.len() as i32,
             n_nights: 2,
             arc_days: 1.0,
@@ -1424,6 +1522,7 @@ pub(crate) mod tests {
             updated_at: 0.0,
             orbit: None,
             neo_score: None,
+            trail_angle_offset_sigma: None,
             itf: Vec::new(),
         }
     }
@@ -1440,7 +1539,7 @@ pub(crate) mod tests {
         };
         let (m, j) = nights(&[1, 1, 1]);
         assert_eq!(
-            track_flags(&observed(&m, &j, &[]), None, None),
+            track_flags(&observed(&m, &j, &[]), None, None, None),
             vec![TO_CONFIRM.to_string()]
         );
         let (m, j) = nights(&[2, 1, 1]);
@@ -1449,8 +1548,12 @@ pub(crate) mod tests {
         assert!(!constrained(&observed(&m, &j, &[])));
         let (m, j) = nights(&[2, 2, 1]);
         assert!(constrained(&observed(&m, &j, &[])));
-        let (m, j) = nights(&[1, 1, 1, 1]);
-        assert!(track_flags(&observed(&m, &j, &[]), None, None).is_empty());
+        let (m, j) = nights(&[1, 1, 1, 1, 1]);
+        assert!(!constrained(&observed(&m, &j, &[])));
+        let (m, j) = nights(&[2, 1, 1, 1]);
+        assert!(constrained(&observed(&m, &j, &[])));
+        let (m, j) = nights(&[1, 1, 1, 1, 1, 1]);
+        assert!(track_flags(&observed(&m, &j, &[]), None, None, None).is_empty());
     }
 
     #[test]
@@ -1460,9 +1563,9 @@ pub(crate) mod tests {
             2460000.0, 2460000.02, 2460001.0, 2460001.02, 2460365.0, 2460365.02, 2460366.0,
             2460366.02,
         ];
-        assert!(track_flags(&observed(&members, &jds, &[]), Some(1.0), Some(0.5)).is_empty());
+        assert!(track_flags(&observed(&members, &jds, &[]), Some(1.0), Some(0.5), None).is_empty());
         assert_eq!(
-            track_flags(&observed(&members, &jds, &[]), Some(8.0), Some(4.0)),
+            track_flags(&observed(&members, &jds, &[]), Some(8.0), Some(4.0), None),
             vec![PHOTOMETRY.to_string(), LONG_GAP.to_string()]
         );
         let jds = [
@@ -1470,7 +1573,7 @@ pub(crate) mod tests {
             2460367.02,
         ];
         assert_eq!(
-            track_flags(&observed(&members, &jds, &[]), Some(1.0), Some(0.5)),
+            track_flags(&observed(&members, &jds, &[]), Some(1.0), Some(0.5), None),
             vec![LONG_GAP.to_string()]
         );
     }
@@ -1579,10 +1682,12 @@ pub(crate) mod tests {
             orbit: None,
             seeds: Vec::new(),
             mag_spread: None,
+            ztf_images: None,
             designation: None,
             kind: None,
             near_planet: None,
             neo_score: None,
+            trail_angle_offset_sigma: None,
             superseded: Vec::new(),
             contested: ztf(&[11, 12]),
             dropped: Vec::new(),
@@ -1708,6 +1813,12 @@ pub(crate) mod tests {
         assert_eq!(band_letter("Vj"), Some('V'));
         assert_eq!(itf_row(2_943_497_171_515_015_010), None);
         assert_eq!(itf_row(detection_id(&Survey::Decam, 7)), None);
+        let css = ItfObservation {
+            id: -42,
+            stn: "G96".to_string(),
+            ..itf(1, 2460001.95)
+        };
+        assert_eq!(css.detection().id, -42);
     }
 
     #[test]
@@ -1725,6 +1836,29 @@ pub(crate) mod tests {
             &[2460000.80, 2460000.82],
             &[]
         )));
+    }
+
+    #[test]
+    fn test_another_survey_counts_only_within_reach_of_the_tracks_own_nights() {
+        let own = [2460000.80, 2460000.82, 2460003.80];
+        assert!(within_reach(&own, 2460002.0));
+        assert!(within_reach(&own, 2460006.7));
+        assert!(!within_reach(&own, 2460006.9));
+        assert!(!within_reach(&own, 2459997.7));
+        assert!(!within_reach(&own[..2], 2460000.85));
+    }
+
+    #[test]
+    fn test_a_plan_keeps_only_what_other_surveys_saw_within_its_own_reach() {
+        let mut track = stored("BT000001", &[10, 11, 12]);
+        track.itf = vec![itf(1, 2460001.5), itf(2, 2460004.5)];
+        let (plan, dropped) = UpsertPlan::from(track.clone()).within_own_reach();
+        assert!(dropped);
+        assert_eq!(plan.itf.iter().map(|o| o.id).collect::<Vec<_>>(), vec![1]);
+        track.epochs = vec![2460000.0, 2460000.02, 2460000.04];
+        let (plan, dropped) = UpsertPlan::from(track).within_own_reach();
+        assert!(dropped);
+        assert_eq!((plan.itf.len(), plan.n_nights), (0, 1));
     }
 
     #[test]

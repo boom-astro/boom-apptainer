@@ -10,6 +10,7 @@ use crate::{
     utils::{
         cutouts::{CutoutStorage, CutoutStorageError},
         db::mongify,
+        fits::CutoutError,
         o11y::{
             logging::{as_error, log_error, WARN},
             metrics::SCHEDULER_METER,
@@ -25,7 +26,7 @@ use crate::{
 use std::collections::HashSet;
 use std::{collections::HashMap, fmt::Debug, future::Future, io::Read, sync::LazyLock};
 
-use apache_avro::{from_avro_datum, from_value, Schema};
+use apache_avro::{from_avro_datum, from_value, types::Value, Schema};
 use futures::{future::join_all, TryStreamExt};
 use mongodb::{
     bson::{doc, Bson, Document},
@@ -279,6 +280,8 @@ pub enum AlertError {
     InvalidDiffmaglim(f32),
     #[error("cutout storage error")]
     CutoutStorageError(#[from] CutoutStorageError),
+    #[error("cutout error")]
+    CutoutError(#[from] CutoutError),
     #[error("invalid timeseries input: {0}")]
     InvalidTimeseriesInput(String),
     #[error("failed to run fallback aux update (no match with existing aux for {0})")]
@@ -599,6 +602,50 @@ impl SchemaRegistry {
     }
 }
 
+pub fn inline_named_types(root: &str, named: &[&str]) -> String {
+    let mut pending: HashMap<String, serde_json::Value> = named
+        .iter()
+        .map(|json| {
+            let value: serde_json::Value =
+                serde_json::from_str(json).expect("a bundled schema must be JSON");
+            let fullname = format!(
+                "{}.{}",
+                value["namespace"].as_str().unwrap_or_default(),
+                value["name"].as_str().unwrap_or_default()
+            );
+            (fullname, value)
+        })
+        .collect();
+    let mut root: serde_json::Value =
+        serde_json::from_str(root).expect("a bundled schema must be JSON");
+    inline_into(&mut root, &mut pending);
+    root.to_string()
+}
+
+fn inline_into(value: &mut serde_json::Value, pending: &mut HashMap<String, serde_json::Value>) {
+    match value {
+        serde_json::Value::String(name) => {
+            if let Some(mut definition) = pending.remove(name.as_str()) {
+                inline_into(&mut definition, pending);
+                *value = definition;
+            }
+        }
+        serde_json::Value::Array(items) => {
+            for item in items {
+                inline_into(item, pending);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            for key in ["type", "items", "values", "fields"] {
+                if let Some(child) = map.get_mut(key) {
+                    inline_into(child, pending);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Default)]
 pub struct SchemaCache {
     cached_schema: Option<Schema>,
@@ -611,6 +658,13 @@ impl SchemaCache {
         &mut self,
         avro_bytes: &[u8],
     ) -> Result<T, AlertError> {
+        let value = self.value_from_avro_bytes(avro_bytes)?;
+        let alert: T = from_value::<T>(&value).inspect_err(as_error!())?;
+        Ok(alert)
+    }
+
+    #[instrument(skip_all, err)]
+    pub fn value_from_avro_bytes(&mut self, avro_bytes: &[u8]) -> Result<Value, AlertError> {
         // the header ends with the size of the data block, a variable-length integer whose
         // width depends on the size of the alert, so the start index cannot be cached
         let (schema_json, start_idx) =
@@ -626,9 +680,7 @@ impl SchemaCache {
         let value = from_avro_datum(schema, &mut &avro_bytes[start_idx..], None)
             .inspect_err(as_error!())?;
 
-        let alert: T = from_value::<T>(&value).inspect_err(as_error!())?;
-
-        Ok(alert)
+        Ok(value)
     }
 }
 

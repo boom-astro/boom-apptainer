@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::sync::LazyLock;
 
 use crate::{
     alert::{
         askap,
         base::{
-            find_survey_matches, mean_position, AlertError, AlertWorker, AlertWorkerError,
-            LightcurveJdOnly, ProcessAlertStatus, SchemaCache,
+            find_survey_matches, inline_named_types, mean_position, AlertError, AlertWorker,
+            AlertWorkerError, LightcurveJdOnly, ProcessAlertStatus, SchemaCache,
         },
         decam, lsst, winter, ztf, TimeSeries,
     },
@@ -14,12 +15,14 @@ use crate::{
         cutouts::CutoutStorage,
         db::{mongify_vec, update_timeseries_op},
         enums::Survey,
+        fits::uncompress_image,
         host::{self, HostGalaxyAssociation, HostGalaxyConfig},
         lightcurves::{flux2mag, fluxerr2diffmaglim, Band, ROMAN_ZP_AB_NJY, SNT},
         o11y::logging::as_error,
         spatial::{xmatch, Coordinates},
     },
 };
+use apache_avro::{from_avro_datum, from_value, types::Value, Schema};
 use apache_avro_derive::AvroSchema;
 use apache_avro_macros::serdavro;
 use constcat::concat;
@@ -36,6 +39,40 @@ pub const ALERT_COLLECTION: &str = concat!(STREAM_NAME, "_alerts");
 pub const ALERT_AUX_COLLECTION: &str = concat!(STREAM_NAME, "_alerts_aux");
 
 const OBJECT_ID_PREFIX: &str = concat!(STREAM_NAME, "-");
+
+macro_rules! rapid_schema {
+    ($files:literal) => {
+        LazyLock::new(|| {
+            Schema::parse_str(&inline_named_types(
+                include_str!(std::concat!($files, ".alert.avsc")),
+                &[
+                    include_str!(std::concat!($files, ".diaSource.avsc")),
+                    include_str!(std::concat!($files, ".diaObject.avsc")),
+                    include_str!(std::concat!($files, ".diaForcedSource.avsc")),
+                    include_str!(std::concat!($files, ".ssMatch.avsc")),
+                    include_str!(std::concat!($files, ".refMatch.avsc")),
+                    include_str!(std::concat!($files, ".nedMatch.avsc")),
+                    include_str!(std::concat!($files, ".lvsMatch.avsc")),
+                    include_str!(std::concat!($files, ".gaiaMatch.avsc")),
+                ],
+            ))
+            .expect("the bundled RAPID schemas must parse")
+        })
+    };
+}
+
+static ROMAN_SCHEMA_V00_09: LazyLock<Schema> =
+    rapid_schema!("../../schemas/roman/00.09/rapid.v00_09");
+static ROMAN_SCHEMA_V00_10: LazyLock<Schema> =
+    rapid_schema!("../../schemas/roman/00.10/rapid.v00_10");
+
+fn roman_schema(schema_id: u32) -> Option<&'static Schema> {
+    match schema_id {
+        9 => Some(&*ROMAN_SCHEMA_V00_09),
+        10 => Some(&*ROMAN_SCHEMA_V00_10),
+        _ => None,
+    }
+}
 
 /// A single-epoch detection on a Roman difference image.
 #[serde_as]
@@ -60,6 +97,9 @@ pub struct RomanDiaSource {
     /// Effective mid-observation time (UTC scale) [MJD].
     #[serde(rename = "midpointMjd")]
     pub midpoint_mjd: f64,
+    /// Time the alert was processed (UTC scale) [MJD].
+    #[serde(rename = "timeProcessedMjd")]
+    pub time_processed_mjd: Option<f64>,
     /// Exposure time [s].
     #[serde(rename = "exposureTime")]
     pub exposure_time: Option<f32>,
@@ -102,6 +142,12 @@ pub struct RomanDiaSource {
     /// Uncertainty in apFlux (schema stub) [nJy].
     #[serde(rename = "apFluxErr")]
     pub ap_flux_err: Option<f32>,
+    /// AB zero point of the image the fluxes were measured on: the magnitude of 1 DN/s [mag].
+    #[serde(rename = "zeroPoint")]
+    pub zero_point: Option<f32>,
+    /// Pixel area map value at the source position, a factor in the fluxes.
+    #[serde(rename = "pixelAreaFactor")]
+    pub pixel_area_factor: Option<f32>,
     /// Forced PSF flux on science image (schema stub) [nJy].
     #[serde(rename = "scienceFlux")]
     pub science_flux: Option<f32>,
@@ -135,12 +181,17 @@ pub struct RomanDiaSource {
     pub roundness1: Option<f32>,
     /// Source roundness statistic (second moment ratio).
     pub roundness2: Option<f32>,
+    /// Ratio of the source's windowed long to short width; 1 is round.
+    pub elongation: Option<f32>,
     /// Peak pixel value in the difference image footprint.
     pub peak: Option<f32>,
     /// Measure of extendedness (schema stub).
     pub extendedness: Option<f32>,
     /// Reliability score from the real-bogus ML classifier.
     pub reliability: Option<f32>,
+    /// Score at or above which the classifier calls a detection real.
+    #[serde(rename = "reliabilityThreshold")]
+    pub reliability_threshold: Option<f32>,
     /// Version of the reliability classifier.
     #[serde(rename = "reliabilityVersion")]
     pub reliability_version: Option<String>,
@@ -159,11 +210,9 @@ pub struct RomanDiaSource {
     /// Uncertainty in ixy.
     #[serde(rename = "ixyErr")]
     pub ixy_err: Option<f32>,
-    /// Source elongation.
-    pub elong: Option<f32>,
     /// Bitmask of PSF-fit failure flags.
     #[serde(rename = "psfFitFlags")]
-    pub psf_fit_flags: i64,
+    pub psf_fit_flags: Option<i64>,
     /// Saturated pixel in the source footprint.
     #[serde(rename = "pixelFlags_saturated")]
     pub pixel_flags_saturated: Option<bool>,
@@ -193,16 +242,32 @@ pub struct RomanDiaSource {
     /// Source is a candidate solar-system object.
     #[serde(rename = "isSSCandidate")]
     pub is_ss_candidate: Option<bool>,
+    /// MJD of the earliest exposure of the reference image covering this position (UTC scale).
+    #[serde(rename = "firstRefMjd")]
+    pub first_ref_mjd: Option<f64>,
+    /// MJD of the latest exposure of the reference image covering this position (UTC scale).
+    #[serde(rename = "lastRefMjd")]
+    pub last_ref_mjd: Option<f64>,
+    /// Object first detected at or before lastRefMjd, so the reference may hold its light.
+    #[serde(rename = "refMayContainObject")]
+    pub ref_may_contain_object: Option<bool>,
     /// RAPID field identifier.
     pub field: i32,
     /// HEALPix index at order 6.
     pub hp6: i32,
     /// HEALPix index at order 9.
     pub hp9: i32,
-    /// RAPID processing identifier.
-    pub pid: i64,
+    /// RAPID processing identifier of the science image.
+    pub pid: Option<i64>,
+    /// RAPID processing identifier of the difference image.
+    #[serde(rename = "diffImageId")]
+    pub diff_image_id: Option<i64>,
     /// Roman SOC observation identifier.
+    #[serde(rename = "observationId", alias = "observation_id")]
     pub observation_id: Option<String>,
+    /// Roman program category (CCS core community survey, COM commissioning).
+    #[serde(rename = "programCategory")]
+    pub program_category: Option<String>,
     /// Roman observing program number.
     pub program: Option<i32>,
     /// Observing plan number.
@@ -329,17 +394,17 @@ pub struct RomanDiaObject {
     /// First measured declination of the object centroid; ICRS [deg].
     pub dec0: f64,
     /// Mean right ascension of the object centroid; ICRS [deg].
-    #[serde(rename = "meanRa")]
-    pub mean_ra: Option<f64>,
+    #[serde(alias = "meanRa")]
+    pub ra: Option<f64>,
     /// Mean declination of the object centroid; ICRS [deg].
-    #[serde(rename = "meanDec")]
-    pub mean_dec: Option<f64>,
-    /// Uncertainty in ra [deg].
-    #[serde(rename = "raErr")]
-    pub ra_err: Option<f32>,
-    /// Uncertainty in dec [deg].
-    #[serde(rename = "decErr")]
-    pub dec_err: Option<f32>,
+    #[serde(alias = "meanDec")]
+    pub dec: Option<f64>,
+    /// Standard deviation of associated right ascensions [deg].
+    #[serde(rename = "raSigma")]
+    pub ra_sigma: Option<f32>,
+    /// Standard deviation of associated declinations [deg].
+    #[serde(rename = "decSigma")]
+    pub dec_sigma: Option<f32>,
     /// Total number of associated diaSources.
     #[serde(rename = "nDiaSources")]
     pub n_dia_sources: i32,
@@ -349,17 +414,9 @@ pub struct RomanDiaObject {
     /// MJD of the latest associated diaSource (UTC scale).
     #[serde(rename = "lastDiaSourceMjd")]
     pub last_dia_source_mjd: Option<f64>,
-    /// Start of the validity interval for this object summary (UTC scale).
-    #[serde(rename = "validityStartMjd")]
-    pub validity_start_mjd: f64,
-    /// Number of times the object position fell on an observed image (stub).
-    pub ncovhist: Option<i32>,
-    /// MJD of the earliest exposure in the reference image (stub).
-    #[serde(rename = "firstRefMjd")]
-    pub first_ref_mjd: Option<f64>,
-    /// MJD of the latest exposure in the reference image (stub).
-    #[serde(rename = "lastRefMjd")]
-    pub last_ref_mjd: Option<f64>,
+    /// Number of L2 images whose footprint held the object position.
+    #[serde(rename = "nCoverage", alias = "nDiaCoverage")]
+    pub n_coverage: Option<i32>,
 }
 
 /// Forced photometry at the object position on a difference image.
@@ -370,8 +427,6 @@ pub struct RomanDiaObject {
 pub struct RomanDiaForcedSource {
     #[serde(rename = "diaForcedSourceId")]
     pub dia_forced_source_id: i64,
-    #[serde(rename = "diaObjectId")]
-    pub dia_object_id: i64,
     #[serde(rename = "expId")]
     pub exp_id: i64,
     pub detector: i32,
@@ -386,6 +441,12 @@ pub struct RomanDiaForcedSource {
     pub science_flux: Option<f32>,
     #[serde(rename = "scienceFluxErr")]
     pub science_flux_err: Option<f32>,
+    #[serde(rename = "zeroPoint")]
+    pub zero_point: Option<f32>,
+    #[serde(rename = "pixelAreaFactor")]
+    pub pixel_area_factor: Option<f32>,
+    #[serde(rename = "psfFitFlags")]
+    pub psf_fit_flags: Option<i64>,
     /// Effective mid-observation time (UTC scale) [MJD].
     #[serde(rename = "midpointMjd")]
     pub midpoint_mjd: f64,
@@ -474,7 +535,6 @@ pub struct RomanSsMatch {
     pub pred_v_mag: Option<f32>,
 }
 
-/// RAPID Avro alert schema v00.02.
 #[derive(Debug, PartialEq, Clone, Deserialize, Serialize)]
 pub struct RomanRawAvroAlert {
     #[serde(rename(deserialize = "schemaVersion"))]
@@ -486,8 +546,7 @@ pub struct RomanRawAvroAlert {
     #[serde(rename(deserialize = "diaSource"))]
     pub dia_source: RomanDiaSource,
     #[serde(rename = "prvDiaSources")]
-    #[serde(deserialize_with = "deserialize_prv_candidates")]
-    pub prv_candidates: Option<Vec<RomanCandidate>>,
+    pub prv_dia_sources: Option<Vec<RomanDiaSource>>,
     #[serde(rename = "prvDiaForcedSources")]
     #[serde(deserialize_with = "deserialize_prv_forced_sources")]
     pub fp_hists: Option<Vec<RomanForcedPhot>>,
@@ -504,8 +563,6 @@ pub struct RomanRawAvroAlert {
     #[serde(rename = "cutoutReference")]
     #[serde(deserialize_with = "deserialize_cutout")]
     pub cutout_reference: Vec<u8>,
-    pub observation_reason: Option<String>,
-    pub target_name: Option<String>,
 }
 
 /// RAPID times are UTC, not TAI like Rubin's.
@@ -517,9 +574,9 @@ fn deserialize_optional_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Er
 where
     D: Deserializer<'de>,
 {
-    match <Option<i64> as Deserialize>::deserialize(deserializer)? {
-        Some(0) | None => Ok(None),
-        Some(id) => Ok(Some(id)),
+    match i64::deserialize(deserializer)? {
+        0 => Ok(None),
+        id => Ok(Some(id)),
     }
 }
 
@@ -532,26 +589,6 @@ where
     match cutout {
         None => Err(serde::de::Error::custom("Missing cutout data")),
         Some(cutout) => Ok(cutout),
-    }
-}
-
-fn deserialize_prv_candidates<'de, D>(
-    deserializer: D,
-) -> Result<Option<Vec<RomanCandidate>>, D::Error>
-where
-    D: Deserializer<'de>,
-{
-    let dia_sources = <Option<Vec<RomanDiaSource>> as Deserialize>::deserialize(deserializer)?;
-    match dia_sources {
-        None => Ok(None),
-        Some(dia_sources) => {
-            let candidates = dia_sources
-                .into_iter()
-                .map(RomanCandidate::try_from)
-                .collect::<Result<Vec<RomanCandidate>, AlertError>>()
-                .map_err(serde::de::Error::custom)?;
-            Ok(Some(candidates))
-        }
     }
 }
 
@@ -645,6 +682,55 @@ pub struct RomanAlertWorker {
     winter_alert_aux_collection: mongodb::Collection<Document>,
     askap_alert_aux_collection: mongodb::Collection<Document>,
     schema_cache: SchemaCache,
+}
+
+// RAPID makes fields nullable or required from one schema version to the next
+fn as_unions(value: Value) -> Value {
+    match value {
+        Value::Record(fields) => Value::Record(
+            fields
+                .into_iter()
+                .map(|(name, field)| match as_unions(field) {
+                    union @ Value::Union(..) => (name, union),
+                    plain => (name, Value::Union(1, Box::new(plain))),
+                })
+                .collect(),
+        ),
+        Value::Array(items) => Value::Array(items.into_iter().map(as_unions).collect()),
+        Value::Union(index, inner) => Value::Union(index, Box::new(as_unions(*inner))),
+        other => other,
+    }
+}
+
+#[instrument(skip_all, err)]
+fn decode_roman_alert(
+    schema_cache: &mut SchemaCache,
+    avro_bytes: &[u8],
+) -> Result<RomanRawAvroAlert, AlertError> {
+    let value = match avro_bytes {
+        [b'O', b'b', b'j', 1, ..] => schema_cache.value_from_avro_bytes(avro_bytes)?,
+        [0, a, b, c, d, datum @ ..] => {
+            let schema_id = u32::from_be_bytes([*a, *b, *c, *d]);
+            let schema = roman_schema(schema_id).ok_or_else(|| {
+                AlertError::DecodeError(format!("unsupported RAPID schema id {schema_id}"))
+            })?;
+            from_avro_datum(schema, &mut &datum[..], None)?
+        }
+        _ => {
+            return Err(AlertError::DecodeError(
+                "not a RAPID alert packet".to_string(),
+            ))
+        }
+    };
+    let mut alert: RomanRawAvroAlert = from_value(&as_unions(value))?;
+    if let Some(dia_object) = &alert.dia_object {
+        let dia_object_id = Some(dia_object.dia_object_id);
+        alert.dia_source.dia_object_id = dia_object_id;
+        for dia_source in alert.prv_dia_sources.iter_mut().flatten() {
+            dia_source.dia_object_id = dia_object_id;
+        }
+    }
+    Ok(alert)
 }
 
 impl RomanAlertWorker {
@@ -868,7 +954,7 @@ impl AlertWorker for RomanAlertWorker {
 
         let worker = RomanAlertWorker {
             xmatch_configs,
-            host_galaxy_config: config.host_galaxy.clone(),
+            host_galaxy_config: config.host_galaxy.for_survey(&Survey::Roman),
             db,
             alert_collection,
             alert_aux_collection,
@@ -895,10 +981,8 @@ impl AlertWorker for RomanAlertWorker {
     #[instrument(skip_all, err)]
     async fn process_alert(&mut self, avro_bytes: &[u8]) -> Result<ProcessAlertStatus, AlertError> {
         let now = Time::now().to_jd();
-        let avro_alert: RomanRawAvroAlert = self
-            .schema_cache
-            .alert_from_avro_bytes(avro_bytes)
-            .inspect_err(as_error!())?;
+        let avro_alert =
+            decode_roman_alert(&mut self.schema_cache, avro_bytes).inspect_err(as_error!())?;
 
         let candidate = RomanCandidate::new(avro_alert.dia_source, avro_alert.dia_object)?;
 
@@ -909,7 +993,12 @@ impl AlertWorker for RomanAlertWorker {
         let ss_matches = avro_alert.ss_matches.unwrap_or_default();
         let is_sso = !ss_matches.is_empty() || candidate.dia_source.is_ss_candidate == Some(true);
 
-        let mut prv_candidates = avro_alert.prv_candidates.unwrap_or_default();
+        let mut prv_candidates = avro_alert
+            .prv_dia_sources
+            .unwrap_or_default()
+            .into_iter()
+            .map(RomanCandidate::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
         prv_candidates.push(candidate.clone());
         let mut fp_hists = avro_alert.fp_hists.unwrap_or_default();
 
@@ -1023,12 +1112,13 @@ impl AlertWorker for RomanAlertWorker {
             }
         }
 
+        let uncompress = |cutout| uncompress_image(cutout).inspect_err(as_error!());
         self.format_and_insert_cutouts(
             candid,
             &object_id,
-            avro_alert.cutout_science,
-            avro_alert.cutout_reference,
-            avro_alert.cutout_difference,
+            uncompress(avro_alert.cutout_science)?,
+            uncompress(avro_alert.cutout_reference)?,
+            uncompress(avro_alert.cutout_difference)?,
             &self.alert_cutout_storage,
         )
         .await
@@ -1223,17 +1313,24 @@ mod tests {
         let (candid, object_id, ra, dec, bytes_content) =
             AlertRandomizer::new_randomized(Survey::Roman).get().await;
         let object_id = format!("ROMAN-{object_id}");
-        let alert: Result<RomanRawAvroAlert, _> =
-            schema_cache.alert_from_avro_bytes(&bytes_content);
+        let alert = decode_roman_alert(&mut schema_cache, &bytes_content);
         assert!(alert.is_ok(), "{:?}", alert.err());
 
         let alert = alert.unwrap();
         assert_eq!(alert.candid, candid);
-        assert_eq!(alert.schema_version.as_deref(), Some("00.02"));
+        assert_eq!(alert.schema_version.as_deref(), Some("00.10"));
 
         assert_eq!(alert.dia_source.band.clone().unwrap(), Band::F146);
+        assert_eq!(alert.dia_source.diff_image_id, Some(336663));
 
-        let prv_candidates = alert.prv_candidates.clone().unwrap();
+        let prv_candidates = alert
+            .prv_dia_sources
+            .clone()
+            .unwrap()
+            .into_iter()
+            .map(RomanCandidate::try_from)
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
         assert_eq!(prv_candidates.len(), 27);
         assert!(prv_candidates.iter().all(|pc| pc.object_id == object_id));
 
@@ -1255,9 +1352,51 @@ mod tests {
         assert!(alert.fp_hists.is_none());
         assert!(alert.ss_matches.is_none());
 
-        assert_eq!(alert.cutout_science.len(), 83520);
-        assert_eq!(alert.cutout_reference.len(), 83520);
-        assert_eq!(alert.cutout_difference.len(), 83520);
+        assert_eq!(alert.cutout_science.len(), 34560);
+        assert_eq!(alert.cutout_reference.len(), 34560);
+        assert_eq!(alert.cutout_difference.len(), 34560);
+    }
+
+    #[test]
+    fn test_roman_alert_from_kafka_packet() {
+        let mut schema_cache = SchemaCache::default();
+        for (schema_id, path) in [
+            (9u32, "tests/data/alerts/roman/alert_v00_09.avro"),
+            (10, "tests/data/alerts/roman/alert.avro"),
+        ] {
+            let payload = std::fs::read(path).unwrap();
+            let value = apache_avro::Reader::new(&payload[..])
+                .unwrap()
+                .next()
+                .unwrap()
+                .unwrap();
+            let mut packet = vec![0];
+            packet.extend_from_slice(&schema_id.to_be_bytes());
+            packet.extend(
+                apache_avro::to_avro_datum(roman_schema(schema_id).unwrap(), value).unwrap(),
+            );
+            let from_file = decode_roman_alert(&mut schema_cache, &payload).unwrap();
+            assert_eq!(
+                decode_roman_alert(&mut schema_cache, &packet).unwrap(),
+                from_file
+            );
+            assert_eq!(from_file.dia_source.dia_object_id, Some(49841446));
+
+            packet[4] = 11;
+            assert!(decode_roman_alert(&mut schema_cache, &packet).is_err());
+        }
+    }
+
+    #[test]
+    fn test_uncompress_cutout() {
+        let payload = std::fs::read("tests/data/alerts/roman/alert.avro").unwrap();
+        let alert = decode_roman_alert(&mut SchemaCache::default(), &payload).unwrap();
+
+        let plain = uncompress_image(alert.cutout_science).unwrap();
+        assert!(plain.starts_with(b"SIMPLE  =                    T"));
+        assert_eq!(&plain[240..270], b"NAXIS1  =                  129");
+        assert_eq!(plain.len(), 83520);
+        assert_eq!(uncompress_image(plain.clone()).unwrap(), plain);
     }
 
     #[tokio::test]
@@ -1265,10 +1404,7 @@ mod tests {
         let mut worker = roman_alert_worker().await;
 
         let (candid, object_id, bytes_content) = seed_roman_alert(&mut worker).await;
-        let parsed_alert: RomanRawAvroAlert = worker
-            .schema_cache
-            .alert_from_avro_bytes(&bytes_content)
-            .unwrap();
+        let parsed_alert = decode_roman_alert(&mut worker.schema_cache, &bytes_content).unwrap();
         let base_prv = RomanCandidate::try_from(parsed_alert.dia_source.clone()).unwrap();
         let mut adapter = RomanAuxBranchAdapter {
             lc_gen: PrvLightcurveGen::new(base_prv, candid + 1),
@@ -1286,10 +1422,7 @@ mod tests {
         let mut worker = roman_alert_worker().await;
         let (candid, _object_id, bytes_content) = seed_roman_alert(&mut worker).await;
 
-        let parsed_alert: RomanRawAvroAlert = worker
-            .schema_cache
-            .alert_from_avro_bytes(&bytes_content)
-            .unwrap();
+        let parsed_alert = decode_roman_alert(&mut worker.schema_cache, &bytes_content).unwrap();
 
         let stored = worker
             .alert_cutout_storage
@@ -1298,9 +1431,18 @@ mod tests {
             .expect("cutout should be retrievable after process_alert");
 
         assert_eq!(stored.candid, candid);
-        assert_eq!(stored.cutout_science, parsed_alert.cutout_science);
-        assert_eq!(stored.cutout_template, parsed_alert.cutout_reference);
-        assert_eq!(stored.cutout_difference, parsed_alert.cutout_difference);
+        assert_eq!(
+            stored.cutout_science,
+            uncompress_image(parsed_alert.cutout_science).unwrap()
+        );
+        assert_eq!(
+            stored.cutout_template,
+            uncompress_image(parsed_alert.cutout_reference).unwrap()
+        );
+        assert_eq!(
+            stored.cutout_difference,
+            uncompress_image(parsed_alert.cutout_difference).unwrap()
+        );
 
         drop_alert_from_collections(candid, &Survey::Roman)
             .await
