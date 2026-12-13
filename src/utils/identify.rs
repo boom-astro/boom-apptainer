@@ -23,6 +23,7 @@ use std::collections::HashMap;
 pub struct OrbitEntry {
     pub designation: String,
     pub elements: OrbitalElements,
+    pub uncertainty: Option<u8>,
 }
 
 /// A detection attributed to a catalogued object.
@@ -334,6 +335,8 @@ pub struct KnownRule {
     /// arcseconds a night.
     pub max_scatter_arcsec: f64,
     pub max_drift_arcsec_per_day: f64,
+    /// Median separation allowed when the MPC rates the orbit U 2 or better.
+    pub max_offset_arcsec: f64,
 }
 
 impl Default for KnownRule {
@@ -348,6 +351,7 @@ impl Default for KnownRule {
             min_nights: 2,
             max_scatter_arcsec: 10.0,
             max_drift_arcsec_per_day: 2.0,
+            max_offset_arcsec: 30.0,
         }
     }
 }
@@ -365,14 +369,7 @@ pub fn track_designation(
     n_detections: usize,
     rule: &KnownRule,
 ) -> Option<String> {
-    let mut votes: HashMap<&str, Vec<&Match>> = HashMap::new();
-    for m in matches {
-        votes.entry(m.designation.as_str()).or_default().push(m);
-    }
-    let (designation, agreeing) = votes
-        .into_iter()
-        // Most detections first; the designation breaks a tie reproducibly.
-        .max_by(|a, b| a.1.len().cmp(&b.1.len()).then(b.0.cmp(a.0)))?;
+    let (designation, agreeing) = leading_designation(matches)?;
     let nights: std::collections::BTreeSet<i64> = agreeing.iter().map(|m| m.night).collect();
     let separations: Vec<f64> = agreeing.iter().map(|m| m.separation_arcsec).collect();
     let centre = median(&separations)?;
@@ -386,6 +383,56 @@ pub fn track_designation(
         && nights.len() >= rule.min_nights
         && steady)
         .then(|| designation.to_string())
+}
+
+pub fn leading_designation<'a>(matches: &[&'a Match]) -> Option<(&'a str, Vec<&'a Match>)> {
+    let mut votes: HashMap<&str, Vec<&Match>> = HashMap::new();
+    for m in matches {
+        votes.entry(m.designation.as_str()).or_default().push(m);
+    }
+    votes
+        .into_iter()
+        .max_by(|a, b| a.1.len().cmp(&b.1.len()).then(b.0.cmp(a.0)))
+}
+
+/// A steady neighbour passes the rule, so this radius is tight.
+const NBODY_MATCH_RADIUS_ARCSEC: f64 = 10.0;
+
+/// Two-body from the catalog's N-body epoch drifts arcseconds a day near Earth.
+pub fn designation_on_nbody_orbit(
+    detections: &[&Detection],
+    n_detections: usize,
+    designation: &str,
+    elements: &OrbitalElements,
+    cfg: &IdentifyConfig,
+    rule: &KnownRule,
+) -> Option<String> {
+    let mut epochs: Vec<f64> = detections.iter().map(|d| d.jd).collect();
+    epochs.sort_by(f64::total_cmp);
+    epochs.dedup();
+    let propagated = crate::utils::nbody::propagate_all(std::slice::from_ref(elements), &epochs, 0)
+        .ok()?
+        .pop()?;
+    let matches: Vec<Match> = detections
+        .iter()
+        .filter_map(|d| {
+            let at = propagated
+                .get(epochs.partition_point(|&jd| jd < d.jd))
+                .copied()
+                .flatten()?;
+            let (ra, dec) = predict_radec_from(&at, d.jd, d.site.as_ref().unwrap_or(&cfg.site));
+            let separation_arcsec = angular_separation_deg(ra, dec, d.ra, d.dec) * 3600.0;
+            (separation_arcsec <= NBODY_MATCH_RADIUS_ARCSEC).then(|| Match {
+                detection_id: d.id,
+                designation: designation.to_string(),
+                separation_arcsec,
+                jd: d.jd,
+                night: d.night(),
+            })
+        })
+        .collect();
+    let matches: Vec<&Match> = matches.iter().collect();
+    track_designation(&matches, n_detections, rule)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -511,10 +558,12 @@ mod tests {
             OrbitEntry {
                 designation: "1".to_string(),
                 elements: ceres_like(),
+                uncertainty: None,
             },
             OrbitEntry {
                 designation: "2".to_string(),
                 elements: pallas_like(),
+                uncertainty: None,
             },
         ]
     }
@@ -603,6 +652,7 @@ mod tests {
         let fast = vec![OrbitEntry {
             designation: "fast".to_string(),
             elements: state_to_elements(&state, jd).expect("a bound orbit"),
+            uncertainty: None,
         }];
         let dets = vec![
             detection_of(&fast[0].elements, 2460010.62, 1),
@@ -690,6 +740,7 @@ mod tests {
                     360.0 * next(),
                     360.0 * next(),
                 ),
+                uncertainty: None,
             })
             .collect()
     }

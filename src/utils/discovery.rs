@@ -15,18 +15,20 @@ use crate::utils::heliolinc::{
     Conics, SkyResolution, State, Track, KM_S_PER_AU_DAY,
 };
 use crate::utils::identify::{
-    identify, known_tracklets, predict_radec, track_designation, IdentifyConfig, KnownRule, Match,
-    MotionRule, OrbitEntry,
+    designation_on_nbody_orbit, identify, known_tracklets, leading_designation, median,
+    predict_radec, track_designation, IdentifyConfig, KnownRule, Match, MotionRule, OrbitEntry,
 };
 use crate::utils::linking::{
-    angular_separation_deg, circular_mean_deg, find_tracklets, night_of, night_start, Detection,
-    Tracklet, TrackletConfig,
+    angular_separation_deg, circular_mean_deg, find_tracklets, night_of, night_start, predict,
+    Detection, Tracklet, TrackletConfig,
 };
 use crate::utils::mpcorb::is_comet_designation;
 use crate::utils::orbit_fit::{
     fit_within, observed_minus_computed, within_precision, Observation, OrbitFit,
 };
-use crate::utils::sso_geometry::{Planet, Site, JUPITER, NEPTUNE, SATURN, URANUS, ZTF};
+use crate::utils::sso_geometry::{
+    OrbitalElements, Planet, Site, JUPITER, NEPTUNE, SATURN, URANUS, ZTF,
+};
 use crate::utils::thor;
 use crate::utils::tracks::{
     acquire_lock, alerts_by_survey, commit_upsert, detection_id, itf_row, member_of, observed,
@@ -491,6 +493,72 @@ fn at_site_precision(cfg: &TrackletConfig, site: Option<&Site>) -> TrackletConfi
 }
 
 const MAX_PAIR_PARTNERS: usize = 3;
+const MIN_COVERAGE: f64 = 0.2;
+// An exposure with nothing this close to the path is taken not to have covered it.
+const PATH_RADIUS_DEG: f64 = 0.25;
+
+fn by_exposure(detections: &[Detection]) -> Vec<(f64, Vec<(f64, f64)>)> {
+    let mut by_jd: HashMap<u64, Vec<(f64, f64)>> = HashMap::new();
+    for d in detections {
+        by_jd.entry(d.jd.to_bits()).or_default().push((d.dec, d.ra));
+    }
+    let mut exposures: Vec<_> = by_jd
+        .into_iter()
+        .map(|(bits, mut sky)| {
+            sky.sort_by(|a, b| a.0.total_cmp(&b.0));
+            (f64::from_bits(bits), sky)
+        })
+        .collect();
+    exposures.sort_by(|a, b| a.0.total_cmp(&b.0));
+    exposures
+}
+
+fn exposures_on_path(
+    tracklet: &Tracklet,
+    (first, last): (f64, f64),
+    exposures: &[(f64, Vec<(f64, f64)>)],
+) -> usize {
+    let lo = exposures.partition_point(|e| e.0 < first);
+    let hi = exposures.partition_point(|e| e.0 <= last);
+    exposures[lo..hi]
+        .iter()
+        .filter(|(jd, sky)| {
+            let (ra, dec) = predict(tracklet, *jd);
+            let from = sky.partition_point(|p| p.0 < dec - PATH_RADIUS_DEG);
+            sky[from..]
+                .iter()
+                .take_while(|p| p.0 <= dec + PATH_RADIUS_DEG)
+                .any(|&(d, r)| angular_separation_deg(r, d, ra, dec) <= PATH_RADIUS_DEG)
+        })
+        .count()
+}
+
+fn without_fragments(mut tracklets: Vec<Tracklet>) -> Vec<Tracklet> {
+    let mut order: Vec<usize> = (0..tracklets.len()).collect();
+    order.sort_by(|&a, &b| {
+        let (a, b) = (&tracklets[a], &tracklets[b]);
+        b.ids
+            .len()
+            .cmp(&a.ids.len())
+            .then(a.rms_arcsec.total_cmp(&b.rms_arcsec))
+    });
+    let mut claimed: HashSet<i64> = HashSet::new();
+    let mut keep = vec![true; tracklets.len()];
+    for k in order {
+        let ids = &tracklets[k].ids;
+        if ids.len() < 3 {
+            continue;
+        }
+        if 2 * ids.iter().filter(|id| claimed.contains(id)).count() > ids.len() {
+            keep[k] = false;
+        } else {
+            claimed.extend(ids.iter().copied());
+        }
+    }
+    let mut keep = keep.into_iter();
+    tracklets.retain(|_| keep.next().unwrap_or(true));
+    tracklets
+}
 
 /// Tracklets found independently in each night the detections span.
 pub fn tracklets_per_night(detections: &[Detection], cfg: &TrackletConfig) -> Vec<Tracklet> {
@@ -508,7 +576,7 @@ pub fn tracklets_per_night(detections: &[Detection], cfg: &TrackletConfig) -> Ve
     nights
         .par_iter()
         .flat_map(|((night, site), dets)| {
-            let mut found = find_tracklets(dets, &at_site_precision(cfg, dets[0].site.as_ref()));
+            let found = find_tracklets(dets, &at_site_precision(cfg, dets[0].site.as_ref()));
             let mut partners: HashMap<i64, usize> = HashMap::new();
             for id in found
                 .iter()
@@ -517,9 +585,26 @@ pub fn tracklets_per_night(detections: &[Detection], cfg: &TrackletConfig) -> Ve
             {
                 *partners.entry(*id).or_default() += 1;
             }
-            found.retain(|t| {
-                t.ids.len() > 2 || t.ids.iter().all(|id| partners[id] <= MAX_PAIR_PARTNERS)
-            });
+            let jd_of: HashMap<i64, f64> = dets.iter().map(|d| (d.id, d.jd)).collect();
+            let exposures = by_exposure(dets);
+            let found: Vec<Tracklet> = found
+                .into_par_iter()
+                .filter(|t| {
+                    if t.ids.len() == 2 && t.ids.iter().any(|id| partners[id] > MAX_PAIR_PARTNERS) {
+                        return false;
+                    }
+                    let span = t
+                        .ids
+                        .iter()
+                        .map(|id| jd_of[id])
+                        .fold((f64::MAX, f64::MIN), |(lo, hi), jd| {
+                            (lo.min(jd), hi.max(jd))
+                        });
+                    t.ids.len() as f64
+                        >= MIN_COVERAGE * exposures_on_path(t, span, &exposures) as f64
+                })
+                .collect();
+            let found = without_fragments(found);
             info!(
                 "night {}{}: {} detections -> {} tracklets",
                 night,
@@ -819,6 +904,8 @@ pub fn thor_clusters(
     kept
 }
 
+const WELL_KNOWN_UNCERTAINTY: u8 = 2;
+
 /// The cataloged object each group of detections is, if any, in the order of
 /// `groups`.
 ///
@@ -841,16 +928,87 @@ pub fn designations(
     members.sort_by_key(|d| d.id);
     let matches = identify(&members, orbits, identify_cfg);
     let by_detection: HashMap<i64, &Match> = matches.iter().map(|m| (m.detection_id, m)).collect();
-    groups
+    let found: Vec<Vec<&Match>> = groups
         .iter()
         .map(|group| {
-            let found: Vec<&Match> = group
+            group
                 .iter()
                 .filter_map(|id| by_detection.get(id).copied())
-                .collect();
-            track_designation(&found, group.len(), rule)
+                .collect()
         })
-        .collect()
+        .collect();
+    let mut known: Vec<Option<String>> = groups
+        .iter()
+        .zip(&found)
+        .map(|(group, found)| track_designation(found, group.len(), rule))
+        .collect();
+    let named: HashSet<&str> = known.iter().flatten().map(String::as_str).collect();
+    let well_known: HashSet<String> = orbits
+        .iter()
+        .filter(|o| o.uncertainty.is_some_and(|u| u <= WELL_KNOWN_UNCERTAINTY))
+        .filter(|o| named.contains(o.designation.as_str()))
+        .map(|o| o.designation.clone())
+        .collect();
+    for (k, found) in known.iter_mut().zip(&found) {
+        let too_far = k
+            .as_ref()
+            .filter(|d| well_known.contains(*d))
+            .is_some_and(|d| {
+                let offsets: Vec<f64> = found
+                    .iter()
+                    .filter(|m| &m.designation == d)
+                    .map(|m| m.separation_arcsec)
+                    .collect();
+                median(&offsets).is_some_and(|o| o > rule.max_offset_arcsec)
+            });
+        if too_far {
+            *k = None;
+        }
+    }
+    let leaders: Vec<Option<&str>> = known
+        .iter()
+        .zip(&found)
+        .map(|(k, found)| {
+            k.is_none()
+                .then(|| leading_designation(found).map(|(designation, _)| designation))
+                .flatten()
+        })
+        .collect();
+    let wanted: HashSet<&str> = leaders.iter().flatten().copied().collect();
+    if wanted.is_empty() {
+        return known;
+    }
+    let elements: HashMap<&str, OrbitalElements> = orbits
+        .iter()
+        .filter(|o| wanted.contains(o.designation.as_str()))
+        .map(|o| (o.designation.as_str(), o.elements))
+        .collect();
+    let by_id: HashMap<i64, &Detection> = members.iter().map(|d| (d.id, d)).collect();
+    let refined: Vec<Option<String>> = groups
+        .par_iter()
+        .zip(leaders.par_iter())
+        .map(|(group, leader)| {
+            let designation = (*leader)?;
+            let detections: Vec<&Detection> = group
+                .iter()
+                .filter_map(|id| by_id.get(id).copied())
+                .collect();
+            designation_on_nbody_orbit(
+                &detections,
+                group.len(),
+                designation,
+                elements.get(designation)?,
+                identify_cfg,
+                rule,
+            )
+        })
+        .collect();
+    for (k, r) in known.iter_mut().zip(refined) {
+        if k.is_none() {
+            *k = r;
+        }
+    }
+    known
 }
 
 const COMET_MATCH_ARCSEC: f64 = 15.0;
@@ -2234,6 +2392,54 @@ mod tests {
         assert_eq!(ids, vec![vec![1, 2]]);
         dets.truncate(2 + 1 + 3);
         assert_eq!(tracklets_per_night(&dets, &cfg).len(), 4);
+    }
+
+    #[test]
+    fn test_a_tracklet_is_dropped_when_most_exposures_over_its_path_missed_it() {
+        let at = |id: i64, jd: f64, ra: f64, dec: f64| Detection {
+            id,
+            jd,
+            ra,
+            dec,
+            ..detection(id, jd)
+        };
+        let mut dets = Vec::new();
+        for k in 0..20 {
+            let jd = 2460000.70 + k as f64 * 2.0 / 1440.0;
+            let drift = 0.3 * (jd - 2460000.70);
+            dets.push(at(100 + k, jd, 120.0, 20.0 + drift));
+            if [0, 9, 19].contains(&k) {
+                dets.push(at(200 + k, jd, 125.0, 20.0 + drift));
+            }
+            dets.push(at(300 + k, jd, 125.0, 20.2));
+        }
+        let cfg = TrackletConfig::default();
+        let ids: Vec<Vec<i64>> = tracklets_per_night(&dets, &cfg)
+            .into_iter()
+            .map(|t| t.ids)
+            .collect();
+        assert_eq!(ids, vec![(100..120).collect::<Vec<i64>>()]);
+        dets.retain(|d| d.id < 300);
+        assert_eq!(tracklets_per_night(&dets, &cfg).len(), 2);
+    }
+
+    #[test]
+    fn test_a_tracklet_mostly_inside_a_longer_one_is_dropped() {
+        let tracklet =
+            |ids: Vec<i64>| Tracklet::from_motion(ids, 2460000.7, 120.0, 20.0, 0.3, 0.0, 0.5);
+        let kept: Vec<Vec<i64>> = without_fragments(vec![
+            tracklet(vec![2, 3, 4, 5, 99]),
+            tracklet(vec![1, 2, 3, 4, 5, 6]),
+            tracklet(vec![6, 7, 8]),
+            tracklet(vec![1, 50]),
+        ])
+        .into_iter()
+        .map(|t| t.ids)
+        .collect();
+        assert_eq!(
+            kept,
+            vec![vec![1, 2, 3, 4, 5, 6], vec![6, 7, 8], vec![1, 50]]
+        );
     }
 
     fn detection(id: i64, jd: f64) -> Detection {
