@@ -2,20 +2,23 @@ use super::context::TaskContext;
 use super::hold_tracks_to_precision::{surveys_of, take_lock};
 use super::ledger::{MutationTarget, Operation};
 use super::TaskError;
-use crate::utils::discovery::{designations, load_positions};
-use crate::utils::identify::{IdentifyConfig, KnownRule, OrbitEntry};
+use crate::utils::discovery::{designations, load_positions, WELL_KNOWN_UNCERTAINTY};
+use crate::utils::identify::{median, nbody_separations, IdentifyConfig, KnownRule, OrbitEntry};
 use crate::utils::linking::Detection;
-use crate::utils::mpcorb::{closest_epoch, load_mpcorb, propagated_to, EPOCHS_COLLECTION};
+use crate::utils::mpcorb::{
+    changed_since, closest_epoch, load_mpcorb, propagated_to, EPOCHS_COLLECTION,
+};
 use crate::utils::nbody::load_planets;
+use crate::utils::sso_geometry::OrbitalElements;
 use crate::utils::tracks::{
     detection_id, release_lock, renew_lock, stamp_members, Member, StoredTrack, TracksLock,
     COUNTERS_COLLECTION, LOCK_RENEW_EVERY, TRACKS_COLLECTION,
 };
 use futures::TryStreamExt;
-use mongodb::bson::{doc, Document};
+use mongodb::bson::{doc, Bson, Document};
 use mongodb::Database;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::time::Instant;
 use utoipa::ToSchema;
 
@@ -28,6 +31,10 @@ pub struct RematchTrackDesignationsParams {
     /// Only these tracks, by id.
     #[serde(default)]
     pub track_ids: Option<Vec<String>>,
+    /// Only unnamed tracks, and only those near an orbit that changed since
+    /// this Unix time. The scheduler sets it after each refresh of MPC_orbits.
+    #[serde(default)]
+    pub orbits_changed_since: Option<f64>,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -72,27 +79,39 @@ fn failed(e: impl std::fmt::Display) -> TaskError {
     TaskError::Failed(e.to_string())
 }
 
-/// A name the catalog no longer finds is kept: DECam's own matches name tracks too.
+/// A name the catalog no longer finds is kept unless ruled out: DECam's own matches name tracks too.
 fn new_designation(
     stored: Option<&str>,
     now: Option<&str>,
-    without_offset_limit: Option<&str>,
+    ruled_out: bool,
 ) -> Option<Option<String>> {
     match (stored, now) {
         (_, Some(now)) if stored != Some(now) => Some(Some(now.to_string())),
-        (Some(stored), None) if without_offset_limit == Some(stored) => Some(None),
+        (Some(_), None) if ruled_out => Some(None),
         _ => None,
     }
 }
 
-async fn match_epoch(
+async fn orbits_at(
+    db: &Database,
+    orbits: &[OrbitEntry],
+    epoch: Option<f64>,
+) -> Result<Vec<OrbitEntry>, TaskError> {
+    match epoch {
+        Some(epoch) => propagated_to(db, orbits.to_vec(), epoch)
+            .await
+            .map_err(failed),
+        None => Ok(orbits.to_vec()),
+    }
+}
+
+/// The readable tracks of `ids`, the detection ids of each, and the detections.
+async fn load_tracks(
     ctx: &TaskContext,
     db: &Database,
     ids: &[String],
-    catalog: &[OrbitEntry],
-    dry_run: bool,
     pass: &mut Pass,
-) -> Result<Vec<(StoredTrack, Option<String>)>, TaskError> {
+) -> Result<(Vec<StoredTrack>, Vec<Vec<i64>>, Vec<Detection>), TaskError> {
     let mut tracks = Vec::with_capacity(ids.len());
     for chunk in ids.chunks(1_000) {
         let docs: Vec<Document> = db
@@ -121,7 +140,6 @@ async fn match_epoch(
     let mut detections: Vec<Detection> = Vec::new();
     let mut seen = HashSet::new();
     for track in tracks {
-        pass.tracks += 1;
         let keys = track.member_keys();
         let mut found: Vec<Detection> = keys
             .iter()
@@ -136,38 +154,79 @@ async fn match_epoch(
         detections.extend(found.into_iter().filter(|d| seen.insert(d.id)));
         checked.push(track);
     }
+    Ok((checked, groups, detections))
+}
 
-    let identify = IdentifyConfig::default();
+/// The tracks of `ids` that `orbits` alone would name.
+async fn named_by(
+    ctx: &TaskContext,
+    db: &Database,
+    ids: &[String],
+    orbits: &[OrbitEntry],
+    pass: &mut Pass,
+) -> Result<Vec<String>, TaskError> {
+    let (tracks, groups, detections) = load_tracks(ctx, db, ids, pass).await?;
     let matched = designations(
         &groups,
         &detections,
-        catalog,
-        &identify,
+        orbits,
+        &IdentifyConfig::default(),
         &KnownRule::default(),
     );
-    let lost: Vec<usize> = (0..checked.len())
-        .filter(|&i| checked[i].designation.is_some() && matched[i].is_none())
+    Ok(tracks
+        .into_iter()
+        .zip(matched)
+        .filter(|(_, designation)| designation.is_some())
+        .map(|(track, _)| track.id)
+        .collect())
+}
+
+async fn match_epoch(
+    ctx: &TaskContext,
+    db: &Database,
+    ids: &[String],
+    catalog: &[OrbitEntry],
+    dry_run: bool,
+    pass: &mut Pass,
+) -> Result<Vec<(StoredTrack, Option<String>)>, TaskError> {
+    let (checked, groups, detections) = load_tracks(ctx, db, ids, pass).await?;
+    let identify = IdentifyConfig::default();
+    let rule = KnownRule::default();
+    let matched = designations(&groups, &detections, catalog, &identify, &rule);
+    let lost: HashSet<&str> = checked
+        .iter()
+        .zip(&matched)
+        .filter(|(_, now)| now.is_none())
+        .filter_map(|(track, _)| track.designation.as_deref())
         .collect();
-    let lost_groups: Vec<Vec<i64>> = lost.iter().map(|&i| groups[i].clone()).collect();
-    let mut without_offset_limit = vec![None; checked.len()];
-    let loose = KnownRule {
-        max_offset_arcsec: f64::INFINITY,
-        ..KnownRule::default()
-    };
-    for (i, d) in lost.iter().zip(designations(
-        &lost_groups,
-        &detections,
-        catalog,
-        &identify,
-        &loose,
-    )) {
-        without_offset_limit[*i] = d;
-    }
+    let well_known: HashMap<&str, &OrbitalElements> = catalog
+        .iter()
+        .filter(|o| o.uncertainty.is_some_and(|u| u <= WELL_KNOWN_UNCERTAINTY))
+        .filter(|o| lost.contains(o.designation.as_str()))
+        .map(|o| (o.designation.as_str(), &o.elements))
+        .collect();
+    let by_id: HashMap<i64, &Detection> = detections.iter().map(|d| (d.id, d)).collect();
 
     let mut changes = Vec::new();
-    for ((track, now), loose) in checked.into_iter().zip(matched).zip(without_offset_limit) {
+    for ((track, now), group) in checked.iter().zip(matched).zip(&groups) {
         let stored = track.designation.as_deref();
-        let Some(to) = new_designation(stored, now.as_deref(), loose.as_deref()) else {
+        let ruled_out = now.is_none()
+            && stored
+                .and_then(|d| well_known.get(d))
+                .and_then(|elements| {
+                    let members: Vec<&Detection> = group
+                        .iter()
+                        .filter_map(|id| by_id.get(id).copied())
+                        .collect();
+                    let separations: Vec<f64> =
+                        nbody_separations(&members, elements, &identify.site)?
+                            .into_iter()
+                            .flatten()
+                            .collect();
+                    median(&separations)
+                })
+                .is_some_and(|offset| offset > rule.max_offset_arcsec);
+        let Some(to) = new_designation(stored, now.as_deref(), ruled_out) else {
             pass.counts(&track.member_keys()).unchanged += 1;
             continue;
         };
@@ -188,7 +247,7 @@ async fn match_epoch(
             }
             (None, None) => {}
         }
-        changes.push((track, to));
+        changes.push((track.clone(), to));
     }
     Ok(changes)
 }
@@ -266,10 +325,13 @@ pub async fn run(
         .iter()
         .filter_map(|d| d.get_f64("_id").ok())
         .collect();
-    let filter = match &params.track_ids {
-        Some(ids) => doc! { "_id": { "$in": ids } },
-        None => doc! {},
-    };
+    let mut filter = doc! {};
+    if let Some(ids) = &params.track_ids {
+        filter.insert("_id", doc! { "$in": ids });
+    }
+    if params.orbits_changed_since.is_some() {
+        filter.insert("designation", Bson::Null);
+    }
     let mut by_epoch: BTreeMap<i64, (Option<f64>, Vec<String>)> = BTreeMap::new();
     let mut cursor = db
         .collection::<Document>(TRACKS_COLLECTION)
@@ -312,19 +374,39 @@ pub async fn run(
 
     load_planets().await.map_err(failed)?;
     let base = load_mpcorb(db).await.map_err(failed)?;
+    let changed: Option<Vec<OrbitEntry>> = match params.orbits_changed_since {
+        Some(since) => {
+            let changed = changed_since(db, since).await.map_err(failed)?;
+            ctx.info(format!("{} orbit(s) changed", changed.len()));
+            Some(
+                base.iter()
+                    .filter(|o| changed.contains(&o.designation))
+                    .cloned()
+                    .collect(),
+            )
+        }
+        None => None,
+    };
     let mut outcome = Ok(());
     for (key, (epoch, ids)) in by_epoch {
         if ctx.is_canceled() {
             outcome = Err(TaskError::Canceled);
             break;
         }
-        let catalog = match epoch {
-            Some(epoch) => propagated_to(db, base.clone(), epoch)
-                .await
-                .map_err(failed)?,
-            None => base.clone(),
+        pass.tracks += ids.len() as u64;
+        let ids = match &changed {
+            Some(orbits) => {
+                let orbits = orbits_at(db, orbits, epoch).await?;
+                named_by(ctx, db, &ids, &orbits, &mut pass).await?
+            }
+            None => ids,
         };
-        let changes = match_epoch(ctx, db, &ids, &catalog, params.dry_run, &mut pass).await?;
+        let changes = if ids.is_empty() {
+            Vec::new()
+        } else {
+            let catalog = orbits_at(db, &base, epoch).await?;
+            match_epoch(ctx, db, &ids, &catalog, params.dry_run, &mut pass).await?
+        };
         if !params.dry_run && !changes.is_empty() {
             let lock = take_lock(ctx, db).await?;
             let written = write(ctx, db, &lock, changes, &mut pass).await;

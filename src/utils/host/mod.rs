@@ -46,7 +46,7 @@ mod types;
 pub use associate::{associate_host, AssociationConfig, AssociationResult};
 pub use association::{HostGalaxyAssociation, HostSummary, StoredHostCandidate};
 pub use catalog::{collect_galaxies, galaxy_from_legacy, galaxy_from_ned, LS_DR10, LS_DR9, NED};
-pub use config::{HostGalaxyConfig, Ps1FallbackConfig};
+pub use config::{DeepFieldCatalog, HostGalaxyConfig, Ps1FallbackConfig};
 pub use dlr::{compute_dlr, DlrResult};
 pub use ellipse::Ellipse;
 pub use error::HostError;
@@ -93,11 +93,13 @@ pub async fn associate_with_photometry(
     db: &mongodb::Database,
 ) -> Option<HostGalaxyAssociation> {
     let mut association = associate_from_xmatches(ra, dec, xmatches, config)?;
-    if association.candidates.is_empty() {
+    if association.best_host.is_none() {
         if let Some(fallback) =
             ps1::associate(ra, dec, xmatches, config, survey, object_id, db).await
         {
-            association = fallback;
+            if fallback.best_host.is_some() || association.candidates.is_empty() {
+                association = fallback;
+            }
         }
     }
     add_spectrum_at_host_center(
@@ -244,7 +246,8 @@ async fn add_spectrum_at_host_center(
     if !catalog::lacks_spectroscopic_redshift(best.z, best.z_type.as_deref()) {
         return;
     }
-    let (ra, dec, radius) = (best.ra, best.dec, config.spectrum_match_arcsec);
+    let (ra, dec) = (best.ra, best.dec);
+    let radius = config.host_match_arcsec(best.catalog.as_deref(), config.spectrum_match_arcsec);
     let in_xmatches = xmatches
         .get(&config.desi_catalog)
         .and_then(|rows| catalog::nearest_galaxy_spectrum(rows, ra, dec, radius))
@@ -303,7 +306,8 @@ async fn add_stellar_mass(
         return;
     }
     let (ra, dec, z) = (best.ra, best.dec, best.z);
-    let radius = config.stellar_mass_match_arcsec;
+    let radius =
+        config.host_match_arcsec(best.catalog.as_deref(), config.stellar_mass_match_arcsec);
     let search = crate::conf::CatalogXmatchConfig {
         catalog: catalog.clone(),
         radius: crate::conf::arcsec_to_radians(radius),
