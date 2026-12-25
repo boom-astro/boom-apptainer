@@ -70,6 +70,7 @@ Stage: build
        /app/target/release/scheduler \
        /app/target/release/task_worker \
        /app/target/release/linker \
+       /app/target/release/gcn_consumer \
        /app/bin/
 
 Bootstrap: docker
@@ -98,6 +99,7 @@ Stage: final
     /app/bin/scheduler /app/scheduler
     /app/bin/task_worker /app/task_worker
     /app/bin/linker /app/linker
+    /app/bin/gcn_consumer /app/gcn_consumer
     /opt/ort /opt/
     /opt/kafka /opt/
 

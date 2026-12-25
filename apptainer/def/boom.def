@@ -79,6 +79,7 @@ From: rust:1.99.1-slim-trixie
     cp /app/target/release/scheduler /app/scheduler
     cp /app/target/release/task_worker /app/task_worker
     cp /app/target/release/linker /app/linker
+    cp /app/target/release/gcn_consumer /app/gcn_consumer
 
     # Cleanup: remove build deps and artifacts to reduce image size
     apt-get purge -y gcc g++ libhdf5-dev libclang-dev perl make libsasl2-dev libcfitsio-dev pkg-config python3-venv

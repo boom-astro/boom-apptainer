@@ -134,7 +134,7 @@ colorize_log() {
 }
 
 STOPPED_FILE="$BOOM_DIR/apptainer/persistent/stopped"
-WATCHED_SERVICES="mongo valkey kafka prometheus otel listener api task-worker linker kuma tempo-inference"
+WATCHED_SERVICES="mongo valkey kafka prometheus otel listener api task-worker linker gcn-consumer kuma tempo-inference"
 WATCHED_SURVEYS="ztf lsst decam winter askap roman"
 
 survey_components() {
@@ -218,12 +218,12 @@ fi
 if [ "$1" == "stop" ]; then
   target="$2"
   if [ -n "$target" ] && [ "$target" != "all" ] && [[ "$target" != boom* ]] && [ "$target" != "consumer" ] && [ "$target" != "scheduler" ] \
-    && [ "$target" != "api" ] && [ "$target" != "task-worker" ] && [ "$target" != "linker" ] && [ "$target" != "dev" ] && [ "$target" != "mongo" ] && [ "$target" != "kafka" ] && [ "$target" != "valkey" ] \
+    && [ "$target" != "api" ] && [ "$target" != "task-worker" ] && [ "$target" != "linker" ] && [ "$target" != "gcn-consumer" ] && [ "$target" != "dev" ] && [ "$target" != "mongo" ] && [ "$target" != "kafka" ] && [ "$target" != "valkey" ] \
     && [ "$target" != "prometheus" ] && [ "$target" != "grafana" ] && [ "$target" != "otel" ] && [ "$target" != "tempo" ] \
     && [ "$target" != "listener" ] && [ "$target" != "kuma" ] && [ "$target" != "tempo-inference" ]; then
     echo -e "${RED}Error: Invalid service name '$target'.${END}"
     echo -e "Usage: ${BLUE}$0 stop [service|all|'empty']${END} ${YELLOW}('empty' will default to all)${END}"
-    echo -e "  ${BLUE}[service]:${END} ${GREEN}boom_<survey> | consumer | scheduler | api | task-worker | linker | dev | mongo | kafka | valkey | prometheus | grafana | otel | tempo | listener | kuma | tempo-inference ${END}"
+    echo -e "  ${BLUE}[service]:${END} ${GREEN}boom_<survey> | consumer | scheduler | api | task-worker | linker | gcn-consumer | dev | mongo | kafka | valkey | prometheus | grafana | otel | tempo | listener | kuma | tempo-inference ${END}"
     exit 1
   fi
 
@@ -261,6 +261,9 @@ if [ "$1" == "stop" ]; then
   fi
   if stop_service "linker" "$target"; then
     apptainer instance stop linker
+  fi
+  if stop_service "gcn-consumer" "$target"; then
+    apptainer instance stop gcn_consumer
   fi
   if stop_service "tempo-inference" "$target"; then
     apptainer instance stop tempo_inference
@@ -358,6 +361,7 @@ if [ "$1" == "health" ]; then
   "$HEALTHCHECK_DIR/api-healthcheck.sh" 0
   "$HEALTHCHECK_DIR/process-healthcheck.sh" "/app/task_worker" task-worker
   "$HEALTHCHECK_DIR/process-healthcheck.sh" "/app/linker" linker
+  "$HEALTHCHECK_DIR/process-healthcheck.sh" "/app/gcn_consumer" gcn-consumer
   "$HEALTHCHECK_DIR/boom-healthcheck.sh"
   "$HEALTHCHECK_DIR/prometheus-healthcheck.sh" 0
   "$HEALTHCHECK_DIR/process-healthcheck.sh" "/otelcol" otel-collector
