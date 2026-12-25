@@ -7,6 +7,7 @@
 #      - api         : starts the Boom API service
 #      - task-worker : starts the task worker (queued catalog ingests, migrations, reprocessing)
 #      - linker      : starts the ZTF moving-object linker (runs once each night is over)
+#      - gcn-consumer : starts the GCN notice consumer (skipped without BOOM_GCN__CLIENT_ID and BOOM_GCN__CLIENT_SECRET)
 #      - boom        : starts boom instance and scheduler/consumer if survey name/date provided
 #      - consumer    : starts the consumer process
 #      - scheduler   : starts the scheduler process
@@ -96,10 +97,10 @@ wait_healthy() {
 }
 
 if [ "$2" != "all" ] && [ "$2" != "boom" ] && [ "$2" != "consumer" ] && [ "$2" != "scheduler" ] && [ "$2" != "api" ] \
-  && [ "$2" != "task-worker" ] && [ "$2" != "linker" ] && [ "$2" != "dev" ] && [ "$2" != "mongo" ] && [ "$2" != "kafka" ] && [ "$2" != "valkey" ] && [ "$2" != "prometheus" ] \
+  && [ "$2" != "task-worker" ] && [ "$2" != "linker" ] && [ "$2" != "gcn-consumer" ] && [ "$2" != "dev" ] && [ "$2" != "mongo" ] && [ "$2" != "kafka" ] && [ "$2" != "valkey" ] && [ "$2" != "prometheus" ] \
   && [ "$2" != "grafana" ] && [ "$2" != "otel" ] && [ "$2" != "tempo" ] && [ "$2" != "listener" ] && [ "$2" != "kuma" ] && [ "$2" != "tempo-inference" ]; then
   echo -e "${RED}Error: Invalid service name '$2'.${END}"
-  echo -e "  ${BLUE}<service>:${END} ${GREEN}boom | consumer | scheduler | api | task-worker | linker | dev | mongo | kafka | valkey | prometheus | grafana | otel | tempo | listener | kuma | tempo-inference | all${END}"
+  echo -e "  ${BLUE}<service>:${END} ${GREEN}boom | consumer | scheduler | api | task-worker | linker | gcn-consumer | dev | mongo | kafka | valkey | prometheus | grafana | otel | tempo | listener | kuma | tempo-inference | all${END}"
   exit 1
 fi
 
@@ -479,6 +480,35 @@ if start_service "linker" "$2"; then
       > "$(fresh_log "$LOGS_DIR/linker.log")" 2>&1 &
     sleep 1
     wait_healthy Linker "$HEALTHCHECK_DIR/process-healthcheck.sh" "/app/linker" linker
+  fi
+fi
+
+# -----------------------------
+# GCN consumer
+# -----------------------------
+if start_service "gcn-consumer" "$2"; then
+  if [ -z "$BOOM_GCN__CLIENT_ID" ] || [ -z "$BOOM_GCN__CLIENT_SECRET" ]; then
+    echo && echo -e "${YELLOW}$(current_datetime) - No GCN credentials in .env, GCN consumer not started${END}"
+  else
+    if apptainer instance list | awk '{print $1}' | grep -xq "gcn_consumer"; then
+      echo && echo -e "${YELLOW}$(current_datetime) - GCN consumer instance is already running${END}"
+    else
+      echo && echo "$(current_datetime) - Starting GCN consumer instance"
+      apptainer instance start \
+        --bind "$BOOM_DIR/.env:/app/.env" \
+        --bind "$CONFIG_FILE:/app/config.yaml" \
+        "$SIF_DIR/boom.sif" gcn_consumer
+      sleep 3
+    fi
+
+    if pgrep -f "/app/gcn_consumer" > /dev/null; then
+      echo -e "${YELLOW}GCN consumer already running.${END}"
+    else
+      setsid apptainer exec --pwd /app "instance://gcn_consumer" /app/gcn_consumer \
+        > "$(fresh_log "$LOGS_DIR/gcn_consumer.log")" 2>&1 &
+      sleep 1
+      wait_healthy "GCN consumer" "$HEALTHCHECK_DIR/process-healthcheck.sh" "/app/gcn_consumer" gcn-consumer
+    fi
   fi
 fi
 
