@@ -280,7 +280,9 @@ pub(super) fn legacy_rows<'a>(
 /// NED-LVS comes first, for its curated diameters and redshift-independent
 /// distances. Legacy Survey shreds large galaxies into many rows, each of which
 /// would split the posterior among fragments of one galaxy, so a Legacy row
-/// inside an accepted NED-LVS galaxy (d_DLR <= 1) is dropped. A DESI spectrum on
+/// inside an accepted NED-LVS galaxy (d_DLR <= 1) is dropped, unless it has its
+/// own spectroscopic redshift and passes the cuts of `is_separate_galaxy`. A
+/// DESI spectrum on
 /// a galaxy's centre then replaces its missing or photometric redshift, and
 /// failing that a NED spectroscopic redshift there, even from a row with no
 /// diameter or of an excluded type, and failing that a deep-field photo-z.
@@ -316,6 +318,10 @@ pub fn collect_galaxies(
 /// spectroscopic redshifts more than `duplicate_max_dz` apart (a background
 /// galaxy seen through a foreground one). The larger listing takes the dropped
 /// one's spectroscopic redshift when it has none.
+///
+/// NED-LVS also lists galaxy pairs and triplets (`GPair`, `GTrpl`). These are
+/// considered after every other listing, so they never absorb a galaxy. Two
+/// numbered members of one system (`NED01`, `NED02`) are never merged.
 pub(super) fn merge_duplicate_listings(
     galaxies: Vec<GalaxyCandidate>,
     config: &HostGalaxyConfig,
@@ -326,8 +332,9 @@ pub(super) fn merge_duplicate_listings(
     // depend on the order the catalogs returned them in.
     largest_first.sort_by(|&i, &j| {
         let (a, b) = (&galaxies[i], &galaxies[j]);
-        b.a_arcsec
-            .total_cmp(&a.a_arcsec)
+        is_galaxy_group(a)
+            .cmp(&is_galaxy_group(b))
+            .then_with(|| b.a_arcsec.total_cmp(&a.a_arcsec))
             .then_with(|| {
                 spectroscopic_redshift(b)
                     .is_some()
@@ -345,6 +352,7 @@ pub(super) fn merge_duplicate_listings(
         let larger = kept.iter().find_map(|(k, ellipse)| {
             let other = slots[*k].as_ref()?;
             (other.catalog == galaxy.catalog
+                && !are_different_members(other, galaxy)
                 && compute_dlr(galaxy.ra, galaxy.dec, other.ra, other.dec, ellipse)
                     .fractional_offset
                     <= config.duplicate_max_dlr
@@ -366,6 +374,24 @@ pub(super) fn merge_duplicate_listings(
         }
     }
     slots.into_iter().flatten().collect()
+}
+
+fn is_galaxy_group(galaxy: &GalaxyCandidate) -> bool {
+    matches!(galaxy.objtype.as_deref(), Some("GPair" | "GTrpl"))
+}
+
+/// Whether two names are different numbered members of one system, such as
+/// `NGC 3690 NED01` and `NGC 3690 NED02`.
+fn are_different_members(a: &GalaxyCandidate, b: &GalaxyCandidate) -> bool {
+    fn member(galaxy: &GalaxyCandidate) -> Option<(&str, &str)> {
+        let (system, number) = galaxy.objname.as_deref()?.rsplit_once(" NED")?;
+        let numbered = !number.is_empty() && number.bytes().all(|c| c.is_ascii_digit());
+        numbered.then_some((system, number))
+    }
+    matches!(
+        (member(a), member(b)),
+        (Some((system_a, a)), Some((system_b, b))) if system_a == system_b && a != b
+    )
 }
 
 fn spectroscopic_redshift(galaxy: &GalaxyCandidate) -> Option<f64> {
@@ -675,12 +701,79 @@ fn shaped_galaxies(
         let is_fragment = ned_ellipses.iter().any(|(ra, dec, ellipse)| {
             compute_dlr(candidate.ra, candidate.dec, *ra, *dec, ellipse).fractional_offset <= 1.0
         });
-        if !is_fragment {
+        if !is_fragment
+            || is_separate_galaxy(&candidate, doc, ls_docs, &ned_ellipses, xmatches, config)
+        {
             galaxies.push(candidate);
         }
     }
 
     galaxies
+}
+
+/// How far from a NED-LVS galaxy's centre a Legacy row must lie to be anything
+/// but that galaxy's core.
+const CORE_RADIUS_ARCSEC: f64 = 3.0;
+/// The faintest a second galaxy may be, as a fraction of the r-band flux of the
+/// NED-LVS galaxy's core. Fainter rows with a spectrum are mostly bright knots.
+const MIN_FLUX_RATIO: f64 = 0.1;
+/// Above this multiple of the core's flux the row is the NED-LVS galaxy itself,
+/// fitted off its catalogued centre.
+const MAX_FLUX_RATIO: f64 = 10.0;
+
+/// Whether a Legacy row inside a NED-LVS ellipse is a galaxy in its own right:
+/// it has a spectroscopic redshift from Legacy or DESI, its r-band flux is not
+/// mostly its neighbours' (`rex_max_fracflux`, as for REX rows), it lies off
+/// every NED-LVS centre, and its flux is comparable to that of the core of any
+/// galaxy containing it. A core with no Legacy flux leaves nothing to compare
+/// with, so the row is dropped.
+fn is_separate_galaxy(
+    candidate: &GalaxyCandidate,
+    doc: &Document,
+    ls_docs: &[Document],
+    ned_ellipses: &[(f64, f64, Ellipse)],
+    xmatches: &std::collections::HashMap<String, Vec<Document>>,
+    config: &HostGalaxyConfig,
+) -> bool {
+    let arcsec = |ra: f64, dec: f64, to_ra: f64, to_dec: f64| {
+        great_circle_distance(ra, dec, to_ra, to_dec) * 3600.0
+    };
+    let has_spectrum = spectroscopic_redshift(candidate).is_some()
+        || xmatches.get(&config.desi_catalog).is_some_and(|spectra| {
+            nearest_galaxy_spectrum(
+                spectra,
+                candidate.ra,
+                candidate.dec,
+                config.spectrum_match_arcsec,
+            )
+            .is_some()
+        });
+    let Some(flux) = opt_f64(doc, "flux_r") else {
+        return false;
+    };
+    let blended = opt_f64(doc, "fracflux_r").is_some_and(|f| f > config.rex_max_fracflux);
+    has_spectrum
+        && !blended
+        && ned_ellipses.iter().all(|(ra, dec, ellipse)| {
+            if arcsec(candidate.ra, candidate.dec, *ra, *dec) <= CORE_RADIUS_ARCSEC {
+                return false;
+            }
+            if compute_dlr(candidate.ra, candidate.dec, *ra, *dec, ellipse).fractional_offset > 1.0
+            {
+                return true;
+            }
+            let core_flux = ls_docs
+                .iter()
+                .filter(|row| {
+                    opt_f64(row, "ra")
+                        .zip(opt_f64(row, "dec"))
+                        .is_some_and(|(r, d)| arcsec(r, d, *ra, *dec) <= CORE_RADIUS_ARCSEC)
+                })
+                .filter_map(|row| opt_f64(row, "flux_r"))
+                .fold(0.0, f64::max);
+            core_flux > 0.0
+                && (MIN_FLUX_RATIO * core_flux..=MAX_FLUX_RATIO * core_flux).contains(&flux)
+        })
 }
 
 #[cfg(test)]
@@ -886,6 +979,46 @@ mod tests {
         assert_eq!(galaxies.len(), 2, "fragments should be absorbed");
         assert_eq!(galaxies[0].catalog.as_deref(), Some(NED));
         assert_eq!(galaxies[1].objname.as_deref(), Some("other"));
+    }
+
+    #[test]
+    fn only_a_separate_galaxy_with_a_spectrum_survives_inside_a_ned_galaxy() {
+        let config = HostGalaxyConfig::default();
+        let row = |name: &str, north_arcsec: f64, flux: f64, z_spec: Option<f64>| {
+            let mut doc = ls_doc(name, 185.728_75, 15.822_3 + north_arcsec / 3600.0);
+            doc.insert("flux_r", flux);
+            if let Some(z) = z_spec {
+                doc.insert("z_spec", z);
+            }
+            doc
+        };
+
+        let mut xmatches = HashMap::new();
+        xmatches.insert(config.ned_catalog.clone(), vec![ned_doc()]);
+        xmatches.insert(
+            config.ls_dr10_catalog.clone(),
+            vec![
+                row("core", 0.0, 100.0, Some(0.005)),
+                row("off-centre core", 2.0, 100.0, Some(0.005)),
+                row("knot", 30.0, 2.0, Some(0.005)),
+                row("no spectrum", 40.0, 60.0, None),
+                row("companion", 20.0, 60.0, Some(0.059)),
+                row("the galaxy itself", 25.0, 1001.0, Some(0.005)),
+                {
+                    let mut blended = row("blended", 35.0, 60.0, Some(0.059));
+                    blended.insert("fracflux_r", 0.51);
+                    blended
+                },
+            ],
+        );
+
+        let names: Vec<_> = collect_galaxies(&xmatches, &config)
+            .into_iter()
+            .filter(|g| g.catalog.as_deref() == Some(LS_DR10))
+            .filter_map(|g| g.objname)
+            .collect();
+
+        assert_eq!(names, ["companion"]);
     }
 
     #[test]
@@ -1666,6 +1799,42 @@ mod duplicate_tests {
                 "order {order:?}"
             );
         }
+    }
+
+    fn listing(name: &str, objtype: &str, diam_arcsec: f64, z: Option<f64>) -> Document {
+        let mut row = ned(name, 0.0, z.map(|z| (z, "SPEC")));
+        row.insert("objtype", objtype);
+        row.insert("Diam", diam_arcsec);
+        row
+    }
+
+    #[test]
+    fn a_pair_or_triplet_does_not_absorb_a_galaxy() {
+        for group in ["GPair", "GTrpl"] {
+            for diam in [60.0, 90.0] {
+                let galaxies = collect_ned(vec![
+                    listing("IC 1008", group, diam, Some(0.022)),
+                    listing("IC 1008 NED02", "G", 60.0, None),
+                ]);
+                assert_eq!(names(&galaxies), ["IC 1008 NED02"], "{group} {diam}");
+                // The galaxy takes the redshift of the pair it absorbs.
+                assert_eq!(galaxies[0].redshift, Some(0.022), "{group} {diam}");
+            }
+        }
+    }
+
+    #[test]
+    fn numbered_members_of_one_system_are_not_merged() {
+        let rows = |second: &str| {
+            vec![
+                listing("UGC 03141 NED01", "G", 60.0, None),
+                listing(second, "G", 40.0, None),
+            ]
+        };
+        assert_eq!(collect_ned(rows("UGC 03141 NED02")).len(), 2);
+        // Another name for the same galaxy is still merged, member or not.
+        assert_eq!(collect_ned(rows("UGC 03141")).len(), 1);
+        assert_eq!(collect_ned(rows("MCG +00-00-001 NED02")).len(), 1);
     }
 
     #[test]
