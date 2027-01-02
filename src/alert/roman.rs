@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::sync::LazyLock;
 
 use crate::{
@@ -6,11 +7,12 @@ use crate::{
         askap,
         base::{
             find_survey_matches, inline_named_types, mean_position, AlertError, AlertWorker,
-            AlertWorkerError, LightcurveJdOnly, ProcessAlertStatus, SchemaCache,
+            AlertWorkerError, LightcurveJdOnly, ProcessAlertStatus, SchemaCache, XMATCH_SURVEYS,
         },
         decam, lsst, winter, ztf, TimeSeries,
     },
     conf::{self, AppConfig},
+    filter::VALID_ZTF_PROGRAMIDS,
     utils::{
         cutouts::CutoutStorage,
         db::{mongify_vec, update_timeseries_op},
@@ -35,10 +37,38 @@ use utoipa::ToSchema;
 
 pub const STREAM_NAME: &str = "ROMAN";
 pub const ROMAN_DEC_RANGE: (f64, f64) = (-90.0, 90.0);
-pub const ALERT_COLLECTION: &str = concat!(STREAM_NAME, "_alerts");
 pub const ALERT_AUX_COLLECTION: &str = concat!(STREAM_NAME, "_alerts_aux");
 
-const OBJECT_ID_PREFIX: &str = concat!(STREAM_NAME, "-");
+pub const JWST_ALERT_AUX_COLLECTION: &str = "JWST_alerts_aux";
+
+/// Selects one of the surveys whose alerts follow RAPID's schema for the generic workers.
+pub trait RapidSurvey: Send + Sync + 'static {
+    const SURVEY: Survey;
+}
+
+pub struct Roman;
+pub struct Jwst;
+pub struct ZtfSkydiff;
+
+impl RapidSurvey for Roman {
+    const SURVEY: Survey = Survey::Roman;
+}
+impl RapidSurvey for Jwst {
+    const SURVEY: Survey = Survey::Jwst;
+}
+impl RapidSurvey for ZtfSkydiff {
+    const SURVEY: Survey = Survey::ZtfSkydiff;
+}
+
+/// Who may see an image of ZTF: everyone (1), its partners (2) or Caltech (3). What does not
+/// tell is for the fewest.
+fn programid(survey: &Survey, category: Option<&str>) -> Option<i32> {
+    let told = category.and_then(|category| category.parse().ok());
+    (*survey == Survey::ZtfSkydiff).then(|| {
+        told.filter(|id| VALID_ZTF_PROGRAMIDS.contains(id))
+            .unwrap_or(3)
+    })
+}
 
 macro_rules! rapid_schema {
     ($files:literal) => {
@@ -66,10 +96,25 @@ static ROMAN_SCHEMA_V00_09: LazyLock<Schema> =
 static ROMAN_SCHEMA_V00_10: LazyLock<Schema> =
     rapid_schema!("../../schemas/roman/00.10/rapid.v00_10");
 
+/// RAPID's 00.10 with the record `stack`, which skydiff adds for detections in stacked images.
+static STACK_SCHEMA: LazyLock<Schema> = LazyLock::new(|| {
+    let mut schema = serde_json::to_value(&*ROMAN_SCHEMA_V00_10).expect("a schema must be JSON");
+    let stack: serde_json::Value = serde_json::from_str(include_str!(
+        "../../schemas/roman/00.10/skydiff.v01.stack.avsc"
+    ))
+    .expect("the bundled stack schema must be JSON");
+    schema["fields"]
+        .as_array_mut()
+        .expect("an alert must be a record")
+        .push(serde_json::json!({ "name": "stack", "type": stack }));
+    Schema::parse(&schema).expect("the schema of stacked alerts must parse")
+});
+
 fn roman_schema(schema_id: u32) -> Option<&'static Schema> {
     match schema_id {
         9 => Some(&*ROMAN_SCHEMA_V00_09),
         10 => Some(&*ROMAN_SCHEMA_V00_10),
+        1_000_010 => Some(&*STACK_SCHEMA),
         _ => None,
     }
 }
@@ -265,7 +310,7 @@ pub struct RomanDiaSource {
     /// Roman SOC observation identifier.
     #[serde(rename = "observationId", alias = "observation_id")]
     pub observation_id: Option<String>,
-    /// Roman program category (CCS core community survey, COM commissioning).
+    /// Roman program category (CCS core community survey, COM commissioning), or ZTF's programid.
     #[serde(rename = "programCategory")]
     pub program_category: Option<String>,
     /// Roman observing program number.
@@ -287,10 +332,10 @@ pub struct RomanDiaSource {
 }
 
 impl RomanDiaSource {
-    /// `objectId` used throughout the pipeline: `ROMAN-` + diaObjectId, since bare integers read as LSST ids.
-    fn object_id(&self) -> Result<String, AlertError> {
+    /// `objectId` used throughout the pipeline: `ROMAN-`, `JWST-` or `ZTFSKYDIFF-` + diaObjectId, since bare integers read as LSST ids.
+    fn object_id(&self, survey: &Survey) -> Result<String, AlertError> {
         match self.dia_object_id {
-            Some(id) => Ok(format!("{OBJECT_ID_PREFIX}{id}")),
+            Some(id) => Ok(format!("{survey}-{id}")),
             None => Err(AlertError::MissingObjectId),
         }
     }
@@ -309,7 +354,81 @@ impl RomanDiaSource {
     }
 }
 
-/// A Roman detection; `jdstarthist` and `ndethist` are only set on the triggering one.
+/// The images that a detection was made in together. Times are UTC.
+#[serde_as]
+#[skip_serializing_none]
+#[serdavro]
+#[derive(Debug, PartialEq, Clone, Deserialize, Serialize, Default, ToSchema)]
+pub struct RomanStack {
+    /// Length that the stack stands for, the same in all alerts of a topic [s].
+    #[serde(rename = "alertCadence")]
+    pub alert_cadence: i32,
+    /// Start of the first image [MJD].
+    #[serde(rename = "obsStartMjd")]
+    pub obs_start_mjd: f64,
+    /// End of the last image [MJD].
+    #[serde(rename = "obsEndMjd")]
+    pub obs_end_mjd: f64,
+    /// Mean time of the images, by how much each counts [MJD].
+    #[serde(rename = "obsWeightedMidpointMjd")]
+    pub obs_weighted_midpoint_mjd: f64,
+    /// Exposure time of all images together [s].
+    #[serde(rename = "integrationTime")]
+    pub integration_time: f32,
+    /// Images with the place of this detection.
+    #[serde(rename = "nImages")]
+    pub n_images: i32,
+    /// Names of all images of the stack.
+    pub images: Vec<String>,
+    /// Reduced chi^2 of the fluxes in the images about their mean.
+    pub chi2: f32,
+    /// Largest part of the flux from one image.
+    #[serde(rename = "strongestShare")]
+    pub strongest_share: f32,
+    /// Largest signal-to-noise ratio in one image.
+    #[serde(rename = "strongestSnr")]
+    pub strongest_snr: f32,
+    /// Places on detectors that it is at, whose flaws are the same in all images there.
+    #[serde(rename = "nPlaces")]
+    pub n_places: i32,
+    /// Least signal-to-noise ratio left without the images at one of those places.
+    #[serde(rename = "restSnr")]
+    pub rest_snr: f32,
+    /// Difference between the light around the detection and a point source, over the noise.
+    pub misfit: f32,
+    /// Width along the wider axis over that of a point source.
+    pub major: f32,
+    /// Width along the other axis over that of a point source.
+    pub minor: f32,
+    /// Part of the variance that comes from known sources at the same place.
+    #[serde(rename = "sourceNoiseShare")]
+    pub source_noise_share: f32,
+    /// Scatter of blank sky around the detection over the errors of the images.
+    #[serde(rename = "skyScatter")]
+    pub sky_scatter: f32,
+    /// Flux at the same place in the differences of the references themselves, where a flaw of
+    /// theirs has the other sign [nJy].
+    #[serde(rename = "refDiffFlux")]
+    pub ref_diff_flux: Option<f32>,
+    /// Uncertainty in refDiffFlux [nJy].
+    #[serde(rename = "refDiffFluxErr")]
+    pub ref_diff_flux_err: Option<f32>,
+}
+
+impl RomanStack {
+    /// Days to add to its time. Stacks of two lengths can have the same images, so each length
+    /// counts as a moment later.
+    pub(super) fn later(&self) -> f64 {
+        f64::from(self.alert_cadence) * 1e-12
+    }
+
+    /// Whether its images span more than 0.01 day (about 15 minutes).
+    pub fn is_long(&self) -> bool {
+        self.obs_end_mjd - self.obs_start_mjd > 0.01
+    }
+}
+
+/// A Roman or JWST detection, or one of skydiff's for ZTF; `jdstarthist`, `ndethist` and `stack` are only set on the triggering one.
 #[serde_as]
 #[skip_serializing_none]
 #[serdavro]
@@ -329,18 +448,24 @@ pub struct RomanCandidate {
     pub isdiffpos: bool,
     pub jdstarthist: Option<f64>,
     pub ndethist: Option<i32>,
+    /// Length of the stack, if the detection is not in a single image [s].
+    pub cadence: Option<i32>,
+    pub stack: Option<RomanStack>,
+    /// ZTF only: public (1), partnership (2) or Caltech (3).
+    pub programid: Option<i32>,
 }
 
 impl RomanCandidate {
     fn new(
         mut dia_source: RomanDiaSource,
         dia_object: Option<RomanDiaObject>,
+        survey: &Survey,
     ) -> Result<Self, AlertError> {
         // RAPID reports |psfFlux| and carries the sign in isNegative.
         if dia_source.is_negative {
             dia_source.psf_flux = dia_source.psf_flux.map(|flux| -flux.abs());
         }
-        let object_id = dia_source.object_id()?;
+        let object_id = dia_source.object_id(survey)?;
         let (magpsf, sigmapsf, diffmaglim, snr_psf) = dia_source.psf_photometry()?;
 
         let (jdstarthist, ndethist) = match dia_object {
@@ -352,7 +477,7 @@ impl RomanCandidate {
         };
 
         Ok(RomanCandidate {
-            jd: mjd_to_jd(dia_source.midpoint_mjd),
+            jd: light_curve_jd(dia_source.midpoint_mjd, dia_source.band.as_ref()),
             object_id,
             magpsf,
             sigmapsf,
@@ -362,15 +487,11 @@ impl RomanCandidate {
             isdiffpos: !dia_source.is_negative,
             jdstarthist,
             ndethist,
+            cadence: None,
+            stack: None,
+            programid: programid(survey, dia_source.program_category.as_deref()),
             dia_source,
         })
-    }
-}
-
-impl TryFrom<RomanDiaSource> for RomanCandidate {
-    type Error = AlertError;
-    fn try_from(dia_source: RomanDiaSource) -> Result<Self, Self::Error> {
-        RomanCandidate::new(dia_source, None)
     }
 }
 
@@ -468,6 +589,10 @@ pub struct RomanForcedPhot {
     pub diffmaglim: f32,
     pub isdiffpos: Option<bool>,
     pub snr_psf: Option<f32>,
+    /// Length of the stack, if the flux is not from a single image [s].
+    pub cadence: Option<i32>,
+    /// The lowest of the alerts it came with, as no flux of skydiff's tells its own.
+    pub programid: Option<i32>,
 }
 
 impl TryFrom<RomanDiaForcedSource> for RomanForcedPhot {
@@ -497,12 +622,17 @@ impl TryFrom<RomanDiaForcedSource> for RomanForcedPhot {
         };
 
         Ok(RomanForcedPhot {
-            jd: mjd_to_jd(dia_forced_source.midpoint_mjd),
+            jd: light_curve_jd(
+                dia_forced_source.midpoint_mjd,
+                dia_forced_source.band.as_ref(),
+            ),
             magpsf,
             sigmapsf,
             diffmaglim: fluxerr2diffmaglim(psf_flux_err, ROMAN_ZP_AB_NJY),
             isdiffpos,
             snr_psf,
+            cadence: None,
+            programid: None,
             dia_forced_source,
         })
     }
@@ -563,11 +693,21 @@ pub struct RomanRawAvroAlert {
     #[serde(rename = "cutoutReference")]
     #[serde(deserialize_with = "deserialize_cutout")]
     pub cutout_reference: Vec<u8>,
+    #[serde(default)]
+    pub stack: Option<RomanStack>,
 }
 
 /// RAPID times are UTC, not TAI like Rubin's.
 fn mjd_to_jd(mjd: f64) -> f64 {
     mjd + 2400000.5
+}
+
+/// NIRCam takes a short and a long band at once, and a light curve has one point per time:
+/// the long one counts as a millisecond later.
+fn light_curve_jd(mjd: f64, band: Option<&Band>) -> f64 {
+    let wavelength = band.and_then(|band| band.to_string().get(1..4)?.parse::<u32>().ok());
+    let later = if wavelength > Some(240) { 1e-8 } else { 0.0 };
+    mjd_to_jd(mjd) + later
 }
 
 fn deserialize_optional_id<'de, D>(deserializer: D) -> Result<Option<i64>, D::Error>
@@ -580,16 +720,13 @@ where
     }
 }
 
-/// Nullable in the RAPID schema, but required downstream.
+/// Empty if it is null.
 fn deserialize_cutout<'de, D>(deserializer: D) -> Result<Vec<u8>, D::Error>
 where
     D: Deserializer<'de>,
 {
     let cutout: Option<Vec<u8>> = apache_avro::serde_avro_bytes_opt::deserialize(deserializer)?;
-    match cutout {
-        None => Err(serde::de::Error::custom("Missing cutout data")),
-        Some(cutout) => Ok(cutout),
-    }
+    Ok(cutout.unwrap_or_default())
 }
 
 fn deserialize_prv_forced_sources<'de, D>(
@@ -614,6 +751,7 @@ where
     }
 }
 
+/// The survey's own list stays empty.
 #[serdavro]
 #[derive(Debug, Deserialize, Serialize, ToSchema, Default)]
 pub struct RomanAliases {
@@ -627,6 +765,10 @@ pub struct RomanAliases {
     pub winter: Vec<String>,
     #[serde(rename = "ASKAP", default)]
     pub askap: Vec<String>,
+    #[serde(rename = "ROMAN", default)]
+    pub roman: Vec<String>,
+    #[serde(rename = "JWST", default)]
+    pub jwst: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -635,6 +777,11 @@ pub struct RomanObject {
     pub object_id: String,
     pub prv_candidates: Vec<RomanCandidate>,
     pub fp_hists: Vec<RomanForcedPhot>,
+    /// The same of stacked images, of every length together.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_candidates: Vec<RomanCandidate>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stack_fp_hists: Vec<RomanForcedPhot>,
     pub is_sso: bool,
     pub cross_matches: Option<HashMap<String, Vec<Document>>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -665,11 +812,52 @@ struct AlertAuxForUpdate {
     #[serde(default)]
     pub fp_hists: Vec<LightcurveJdOnly>,
     #[serde(default)]
+    pub stack_candidates: Vec<LightcurveJdOnly>,
+    #[serde(default)]
+    pub stack_fp_hists: Vec<LightcurveJdOnly>,
+    #[serde(default)]
     pub aliases: Option<Bson>,
     pub version: Option<i32>,
 }
 
-pub struct RomanAlertWorker {
+/// What an alert adds to the light curves of its object.
+pub(super) struct LightCurve<C, F> {
+    pub(super) prv_candidates: Vec<C>,
+    pub(super) fp_hists: Vec<F>,
+    pub(super) stacked: bool,
+}
+
+type RomanLightCurve = LightCurve<RomanCandidate, RomanForcedPhot>;
+
+impl<C, F> LightCurve<C, F> {
+    /// Where the aux document has the two.
+    pub(super) fn fields(&self) -> [&'static str; 2] {
+        if self.stacked {
+            ["stack_candidates", "stack_fp_hists"]
+        } else {
+            ["prv_candidates", "fp_hists"]
+        }
+    }
+}
+
+/// The light curve of an alert's own kind: of single images, or of stacks of the same length.
+pub fn own_light_curve(single: impl Into<Bson>, stacked: impl Into<Bson>) -> Document {
+    doc! {
+        "$cond": {
+            "if": { "$gt": ["$candidate.cadence", 0] },
+            "then": {
+                "$filter": {
+                    "input": { "$ifNull": [stacked.into(), []] },
+                    "as": "point",
+                    "cond": { "$eq": ["$$point.cadence", "$candidate.cadence"] },
+                }
+            },
+            "else": single.into(),
+        }
+    }
+}
+
+pub struct RapidAlertWorker<S: RapidSurvey> {
     xmatch_configs: Vec<conf::CatalogXmatchConfig>,
     host_galaxy_config: HostGalaxyConfig,
     db: mongodb::Database,
@@ -682,8 +870,15 @@ pub struct RomanAlertWorker {
     decam_alert_aux_collection: mongodb::Collection<Document>,
     winter_alert_aux_collection: mongodb::Collection<Document>,
     askap_alert_aux_collection: mongodb::Collection<Document>,
+    roman_alert_aux_collection: mongodb::Collection<Document>,
+    jwst_alert_aux_collection: mongodb::Collection<Document>,
     schema_cache: SchemaCache,
+    _survey: PhantomData<S>,
 }
+
+pub type RomanAlertWorker = RapidAlertWorker<Roman>;
+pub type JwstAlertWorker = RapidAlertWorker<Jwst>;
+pub type ZtfSkydiffAlertWorker = RapidAlertWorker<ZtfSkydiff>;
 
 // RAPID makes fields nullable or required from one schema version to the next
 fn as_unions(value: Value) -> Value {
@@ -704,7 +899,7 @@ fn as_unions(value: Value) -> Value {
 }
 
 #[instrument(skip_all, err)]
-fn decode_roman_alert(
+pub(super) fn decode_roman_alert(
     schema_cache: &mut SchemaCache,
     avro_bytes: &[u8],
 ) -> Result<RomanRawAvroAlert, AlertError> {
@@ -724,6 +919,14 @@ fn decode_roman_alert(
         }
     };
     let mut alert: RomanRawAvroAlert = from_value(&as_unions(value))?;
+    // A stack only has the difference.
+    let mut needed = vec![&alert.cutout_difference];
+    if alert.stack.is_none() {
+        needed.extend([&alert.cutout_science, &alert.cutout_reference]);
+    }
+    if needed.iter().any(|cutout| cutout.is_empty()) {
+        return Err(AlertError::DecodeError("missing cutout".to_string()));
+    }
     if let Some(dia_object) = &alert.dia_object {
         let dia_object_id = Some(dia_object.dia_object_id);
         alert.dia_source.dia_object_id = dia_object_id;
@@ -734,10 +937,10 @@ fn decode_roman_alert(
     Ok(alert)
 }
 
-impl RomanAlertWorker {
+impl<S: RapidSurvey> RapidAlertWorker<S> {
     async fn get_survey_matches(&self, ra: f64, dec: f64, known: Option<&Bson>) -> RomanAliases {
-        let [ztf, lsst, decam, winter, askap] = find_survey_matches(
-            &Survey::Roman,
+        let [ztf, lsst, decam, winter, askap, roman, jwst] = find_survey_matches(
+            &S::SURVEY,
             ra,
             dec,
             known,
@@ -747,6 +950,8 @@ impl RomanAlertWorker {
                 (Survey::Decam, &self.decam_alert_aux_collection),
                 (Survey::Winter, &self.winter_alert_aux_collection),
                 (Survey::Askap, &self.askap_alert_aux_collection),
+                (Survey::Roman, &self.roman_alert_aux_collection),
+                (Survey::Jwst, &self.jwst_alert_aux_collection),
             ],
         )
         .await;
@@ -756,17 +961,22 @@ impl RomanAlertWorker {
             decam,
             winter,
             askap,
+            roman,
+            jwst,
         }
     }
 
-    async fn link_roman_counterparts(
+    async fn link_survey_counterparts(
         &self,
         object_id: &str,
         aliases: &RomanAliases,
     ) -> Result<(), AlertError> {
+        if !XMATCH_SURVEYS.contains(&S::SURVEY) {
+            return Ok(());
+        }
         self.link_counterparts(
             object_id,
-            &Survey::Roman,
+            &S::SURVEY,
             [
                 (
                     aliases.ztf.as_slice(),
@@ -793,6 +1003,16 @@ impl RomanAlertWorker {
                     &self.askap_alert_aux_collection,
                     Survey::Askap,
                 ),
+                (
+                    aliases.roman.as_slice(),
+                    &self.roman_alert_aux_collection,
+                    Survey::Roman,
+                ),
+                (
+                    aliases.jwst.as_slice(),
+                    &self.jwst_alert_aux_collection,
+                    Survey::Jwst,
+                ),
             ],
         )
         .await
@@ -805,28 +1025,33 @@ impl RomanAlertWorker {
         let result = self
             .alert_aux_collection_update
             .find_one(doc! { "_id": object_id })
-            .projection(
-                doc! { "prv_candidates.jd": 1, "fp_hists.jd": 1, "version": 1, "aliases": 1 },
-            )
+            .projection(doc! {
+                "prv_candidates.jd": 1,
+                "fp_hists.jd": 1,
+                "stack_candidates.jd": 1,
+                "stack_fp_hists.jd": 1,
+                "version": 1,
+                "aliases": 1,
+            })
             .await
             .inspect_err(as_error!())?;
         Ok(result)
     }
 
-    #[instrument(skip(self, prv_candidates, fp_hists, survey_matches), err)]
+    #[instrument(skip(self, light_curve, survey_matches), err)]
     async fn update_aux_fallback(
         &mut self,
         object_id: &str,
-        prv_candidates: &Vec<RomanCandidate>,
-        fp_hists: &Vec<RomanForcedPhot>,
+        light_curve: &RomanLightCurve,
         survey_matches: &Option<RomanAliases>,
         now: f64,
     ) -> Result<(), AlertError> {
+        let [candidates, forced] = light_curve.fields();
         Self::db_only_aux_update(
             object_id,
             doc! {
-                "prv_candidates": update_timeseries_op("prv_candidates", "jd", &mongify_vec(prv_candidates)),
-                "fp_hists": update_timeseries_op("fp_hists", "jd", &mongify_vec(fp_hists)),
+                candidates: update_timeseries_op(candidates, "jd", &mongify_vec(&light_curve.prv_candidates)),
+                forced: update_timeseries_op(forced, "jd", &mongify_vec(&light_curve.fp_hists)),
             },
             survey_matches,
             now,
@@ -835,33 +1060,70 @@ impl RomanAlertWorker {
         .await
     }
 
-    #[instrument(skip(self, prv_candidates, fp_hists, survey_matches, existing_alert_aux))]
+    /// A flux in a public alert is public, also if an alert for fewer people had it first.
+    #[instrument(skip(self, light_curve), err)]
+    async fn lower_programids(
+        &self,
+        object_id: &str,
+        light_curve: &RomanLightCurve,
+        programid: Option<i32>,
+    ) -> Result<(), AlertError> {
+        let Some(programid) = programid.filter(|id| *id < 3) else {
+            return Ok(());
+        };
+        let [_, forced] = light_curve.fields();
+        let jds: Vec<f64> = light_curve.fp_hists.iter().map(|p| p.jd).collect();
+        self.alert_aux_collection
+            .update_one(
+                doc! { "_id": object_id },
+                doc! { "$set": { format!("{forced}.$[point].programid"): programid } },
+            )
+            .array_filters([
+                doc! { "point.jd": { "$in": jds }, "point.programid": { "$gt": programid } },
+            ])
+            .await?;
+        Ok(())
+    }
+
+    #[instrument(skip(self, light_curve, survey_matches, existing_alert_aux))]
     async fn update_aux_inner(
         &mut self,
         object_id: &str,
-        prv_candidates: &Vec<RomanCandidate>,
-        fp_hists: &Vec<RomanForcedPhot>,
+        light_curve: &RomanLightCurve,
         survey_matches: &Option<RomanAliases>,
         now: f64,
         existing_alert_aux: &AlertAuxForUpdate,
     ) -> Result<(), AlertError> {
         let current_version = existing_alert_aux.version;
 
-        let prepared_prv_candidates = RomanCandidate::prepare_timeseries_update(
-            prv_candidates,
-            &existing_alert_aux.prv_candidates,
-            "prv_candidates",
+        let (existing_candidates, existing_forced) = if light_curve.stacked {
+            (
+                &existing_alert_aux.stack_candidates,
+                &existing_alert_aux.stack_fp_hists,
+            )
+        } else {
+            (
+                &existing_alert_aux.prv_candidates,
+                &existing_alert_aux.fp_hists,
+            )
+        };
+        let [candidates, forced] = light_curve.fields();
+
+        let prepared_candidates = RomanCandidate::prepare_timeseries_update(
+            &light_curve.prv_candidates,
+            existing_candidates,
+            candidates,
         )?;
 
-        let prepared_fp_hists = RomanForcedPhot::prepare_timeseries_update(
-            fp_hists,
-            &existing_alert_aux.fp_hists,
-            "fp_hists",
+        let prepared_forced = RomanForcedPhot::prepare_timeseries_update(
+            &light_curve.fp_hists,
+            existing_forced,
+            forced,
         )?;
 
         let mut push_updates = Document::new();
-        Self::add_to_push_aux_update(&mut push_updates, "prv_candidates", prepared_prv_candidates);
-        Self::add_to_push_aux_update(&mut push_updates, "fp_hists", prepared_fp_hists);
+        Self::add_to_push_aux_update(&mut push_updates, candidates, prepared_candidates);
+        Self::add_to_push_aux_update(&mut push_updates, forced, prepared_forced);
 
         Self::finalize_aux_update(
             object_id,
@@ -875,15 +1137,11 @@ impl RomanAlertWorker {
         .await
     }
 
-    #[instrument(
-        skip(self, prv_candidates, fp_hists, survey_matches, existing_alert_aux),
-        err
-    )]
+    #[instrument(skip(self, light_curve, survey_matches, existing_alert_aux), err)]
     async fn update_aux(
         &mut self,
         object_id: &str,
-        prv_candidates: &Vec<RomanCandidate>,
-        fp_hists: &Vec<RomanForcedPhot>,
+        light_curve: &RomanLightCurve,
         survey_matches: &Option<RomanAliases>,
         now: f64,
         existing_alert_aux: &AlertAuxForUpdate,
@@ -891,8 +1149,7 @@ impl RomanAlertWorker {
         match self
             .update_aux_inner(
                 object_id,
-                prv_candidates,
-                fp_hists,
+                light_curve,
                 survey_matches,
                 now,
                 existing_alert_aux,
@@ -906,7 +1163,7 @@ impl RomanAlertWorker {
                     AlertError::InvalidTimeseriesInput(_) => warn!(error = %e),
                     _ => error!(error = %e),
                 }
-                self.update_aux_fallback(object_id, prv_candidates, fp_hists, survey_matches, now)
+                self.update_aux_fallback(object_id, light_curve, survey_matches, now)
                     .await
             }
         }
@@ -914,14 +1171,14 @@ impl RomanAlertWorker {
 }
 
 #[async_trait::async_trait]
-impl AlertWorker for RomanAlertWorker {
+impl<S: RapidSurvey> AlertWorker for RapidAlertWorker<S> {
     #[instrument(err)]
-    async fn new(config_path: &str) -> Result<RomanAlertWorker, AlertWorkerError> {
+    async fn new(config_path: &str) -> Result<Self, AlertWorkerError> {
         let config = AppConfig::from_path(config_path)?;
 
         let xmatch_configs = config
             .crossmatch
-            .get(&Survey::Roman)
+            .get(&S::SURVEY)
             .cloned()
             .unwrap_or_default();
 
@@ -930,13 +1187,13 @@ impl AlertWorker for RomanAlertWorker {
             .await
             .inspect_err(as_error!("failed to create mongo client"))?;
 
-        let alert_collection = db.collection(&ALERT_COLLECTION);
-        let alert_aux_collection = db.collection(&ALERT_AUX_COLLECTION);
+        let alert_collection = db.collection(&format!("{}_alerts", S::SURVEY));
+        let alert_aux_collection = db.collection(&format!("{}_alerts_aux", S::SURVEY));
         let alert_cutout_storage = config
-            .build_cutout_storage(&Survey::Roman)
+            .build_cutout_storage(&S::SURVEY)
             .await
             .inspect_err(as_error!("failed to create cutout storage"))?;
-        let alert_aux_collection_update = db.collection(&ALERT_AUX_COLLECTION);
+        let alert_aux_collection_update = db.collection(&format!("{}_alerts_aux", S::SURVEY));
 
         let ztf_alert_aux_collection: mongodb::Collection<Document> =
             db.collection(&ztf::ALERT_AUX_COLLECTION);
@@ -953,9 +1210,15 @@ impl AlertWorker for RomanAlertWorker {
         let askap_alert_aux_collection: mongodb::Collection<Document> =
             db.collection(&askap::ALERT_AUX_COLLECTION);
 
-        let worker = RomanAlertWorker {
+        let roman_alert_aux_collection: mongodb::Collection<Document> =
+            db.collection(ALERT_AUX_COLLECTION);
+
+        let jwst_alert_aux_collection: mongodb::Collection<Document> =
+            db.collection(JWST_ALERT_AUX_COLLECTION);
+
+        let worker = RapidAlertWorker {
             xmatch_configs,
-            host_galaxy_config: config.host_galaxy.for_survey(&Survey::Roman),
+            host_galaxy_config: config.host_galaxy.for_survey(&S::SURVEY),
             db,
             alert_collection,
             alert_aux_collection,
@@ -966,17 +1229,20 @@ impl AlertWorker for RomanAlertWorker {
             decam_alert_aux_collection,
             winter_alert_aux_collection,
             askap_alert_aux_collection,
+            roman_alert_aux_collection,
+            jwst_alert_aux_collection,
             schema_cache: SchemaCache::default(),
+            _survey: PhantomData,
         };
         Ok(worker)
     }
 
     fn survey() -> Survey {
-        Survey::Roman
+        S::SURVEY
     }
 
     fn output_queue_name(&self) -> String {
-        format!("{}_alerts_enrichment_queue", RomanAlertWorker::survey())
+        format!("{}_alerts_enrichment_queue", S::SURVEY)
     }
 
     #[instrument(skip_all, err)]
@@ -985,7 +1251,13 @@ impl AlertWorker for RomanAlertWorker {
         let avro_alert =
             decode_roman_alert(&mut self.schema_cache, avro_bytes).inspect_err(as_error!())?;
 
-        let candidate = RomanCandidate::new(avro_alert.dia_source, avro_alert.dia_object)?;
+        let stack = avro_alert.stack;
+        let cadence = stack.as_ref().map(|stack| stack.alert_cadence);
+        let mut candidate =
+            RomanCandidate::new(avro_alert.dia_source, avro_alert.dia_object, &S::SURVEY)?;
+        let later = stack.as_ref().map_or(0.0, RomanStack::later);
+        candidate.cadence = cadence;
+        candidate.jd += later;
 
         let candid = candidate.dia_source.candid;
         let object_id = candidate.object_id.clone();
@@ -999,13 +1271,28 @@ impl AlertWorker for RomanAlertWorker {
             .unwrap_or_default()
             .into_iter()
             .filter(|dia_source| dia_source.psf_flux.is_some() && dia_source.psf_flux_err.is_some())
-            .map(RomanCandidate::try_from)
+            .map(|dia_source| RomanCandidate::new(dia_source, None, &S::SURVEY))
             .collect::<Result<Vec<_>, _>>()?;
-        prv_candidates.push(candidate.clone());
         let mut fp_hists = avro_alert.fp_hists.unwrap_or_default();
+        for point in &mut prv_candidates {
+            point.cadence = cadence;
+            point.jd += later;
+        }
+        for point in &mut fp_hists {
+            point.cadence = cadence;
+            point.jd += later;
+            point.programid = candidate.programid;
+        }
+        prv_candidates.push(candidate.clone());
+        candidate.stack = stack;
 
         RomanCandidate::sanitize_timeseries(&mut prv_candidates);
         RomanForcedPhot::sanitize_timeseries(&mut fp_hists);
+        let light_curve = LightCurve {
+            prv_candidates,
+            fp_hists,
+            stacked: cadence.is_some(),
+        };
 
         let alert = RomanAlert {
             candid,
@@ -1028,7 +1315,8 @@ impl AlertWorker for RomanAlertWorker {
         let existing_alert_aux = self.get_existing_aux(&object_id).await?;
 
         let (match_ra, match_dec) = mean_position(
-            prv_candidates
+            light_curve
+                .prv_candidates
                 .iter()
                 .map(|p| (p.dia_source.ra, p.dia_source.dec)),
         )
@@ -1045,28 +1333,21 @@ impl AlertWorker for RomanAlertWorker {
             .await,
         );
         if let Some(aliases) = survey_matches.as_ref().filter(|_| !is_sso) {
-            self.link_roman_counterparts(&object_id, aliases)
+            self.link_survey_counterparts(&object_id, aliases)
                 .await
                 .inspect_err(as_error!())?;
         }
 
         if let Some(existing) = existing_alert_aux {
-            self.update_aux(
-                &object_id,
-                &prv_candidates,
-                &fp_hists,
-                &survey_matches,
-                now,
-                &existing,
-            )
-            .await
-            .inspect_err(as_error!())?;
+            self.update_aux(&object_id, &light_curve, &survey_matches, now, &existing)
+                .await
+                .inspect_err(as_error!())?;
         } else {
             let xmatches = xmatch(
                 ra,
                 dec,
                 &object_id,
-                &Survey::Roman,
+                &S::SURVEY,
                 &self.xmatch_configs,
                 &self.db,
             )
@@ -1077,15 +1358,17 @@ impl AlertWorker for RomanAlertWorker {
                 &xmatches,
                 &self.host_galaxy_config,
                 &self.xmatch_configs,
-                &Survey::Roman,
+                &S::SURVEY,
                 &object_id,
                 &self.db,
             )
             .await;
-            let obj = RomanObject {
+            let mut obj = RomanObject {
                 object_id: object_id.clone(),
-                prv_candidates,
-                fp_hists,
+                prv_candidates: Vec::new(),
+                fp_hists: Vec::new(),
+                stack_candidates: Vec::new(),
+                stack_fp_hists: Vec::new(),
                 is_sso,
                 cross_matches: Some(xmatches),
                 host_galaxy,
@@ -1094,27 +1377,37 @@ impl AlertWorker for RomanAlertWorker {
                 created_at: now,
                 updated_at: now,
             };
+            let points = (
+                light_curve.prv_candidates.clone(),
+                light_curve.fp_hists.clone(),
+            );
+            if light_curve.stacked {
+                (obj.stack_candidates, obj.stack_fp_hists) = points;
+            } else {
+                (obj.prv_candidates, obj.fp_hists) = points;
+            }
             let result = self.insert_aux(&obj, &self.alert_aux_collection).await;
             if let Err(AlertError::AlertAuxExists) = result {
                 debug!(
                     "Alert aux document for object_id {} already exists. Using fallback update.",
                     object_id
                 );
-                self.update_aux_fallback(
-                    &object_id,
-                    &obj.prv_candidates,
-                    &obj.fp_hists,
-                    &obj.aliases,
-                    now,
-                )
-                .await
-                .inspect_err(as_error!())?;
+                self.update_aux_fallback(&object_id, &light_curve, &obj.aliases, now)
+                    .await
+                    .inspect_err(as_error!())?;
             } else {
                 result.inspect_err(as_error!())?;
             }
         }
 
-        let uncompress = |cutout| uncompress_image(cutout).inspect_err(as_error!());
+        self.lower_programids(&object_id, &light_curve, alert.candidate.programid)
+            .await
+            .inspect_err(as_error!())?;
+
+        let uncompress = |cutout: Vec<u8>| match cutout.is_empty() {
+            true => Ok(cutout),
+            false => uncompress_image(cutout).inspect_err(as_error!()),
+        };
         self.format_and_insert_cutouts(
             candid,
             &object_id,
@@ -1192,16 +1485,14 @@ mod tests {
     async fn apply_update(
         worker: &mut RomanAlertWorker,
         object_id: &str,
-        prv_candidates: Vec<RomanCandidate>,
-        fp_hists: Vec<RomanForcedPhot>,
+        light_curve: RomanLightCurve,
         survey_matches: &Option<RomanAliases>,
         existing_aux: &AlertAuxForUpdate,
     ) {
         worker
             .update_aux(
                 object_id,
-                &prv_candidates,
-                &fp_hists,
+                &light_curve,
                 survey_matches,
                 Time::now().to_jd(),
                 existing_aux,
@@ -1219,7 +1510,7 @@ mod tests {
         type Worker = RomanAlertWorker;
         type ExistingAux = AlertAuxForUpdate;
         type SurveyMatches = Option<RomanAliases>;
-        type Updates = (Vec<RomanCandidate>, Vec<RomanForcedPhot>);
+        type Updates = RomanLightCurve;
 
         async fn load_existing(&self, worker: &Self::Worker, object_id: &str) -> Self::ExistingAux {
             load_aux(worker, object_id).await
@@ -1237,12 +1528,20 @@ mod tests {
         }
 
         fn empty_updates(&self) -> Self::Updates {
-            (vec![], vec![])
+            LightCurve {
+                prv_candidates: vec![],
+                fp_hists: vec![],
+                stacked: false,
+            }
         }
 
         fn updates_at_jds(&mut self, jds: &[f64]) -> Self::Updates {
             assert_eq!(jds.len(), 1);
-            (vec![self.lc_gen.at_jd(jds[0])], vec![])
+            LightCurve {
+                prv_candidates: vec![self.lc_gen.at_jd(jds[0])],
+                fp_hists: vec![],
+                stacked: false,
+            }
         }
 
         async fn inject_corrupted_existing(&self, worker: &Self::Worker, object_id: &str) {
@@ -1295,17 +1594,26 @@ mod tests {
             survey_matches: &Self::SurveyMatches,
             existing_aux: &Self::ExistingAux,
         ) {
-            let (prv_candidates, fp_hists) = updates;
-            apply_update(
-                worker,
-                object_id,
-                prv_candidates,
-                fp_hists,
-                survey_matches,
-                existing_aux,
-            )
-            .await;
+            apply_update(worker, object_id, updates, survey_matches, existing_aux).await;
         }
+    }
+
+    #[test]
+    fn test_bands_taken_at_once_are_two_points() {
+        let point = |band: Band| {
+            RomanForcedPhot::try_from(RomanDiaForcedSource {
+                band: Some(band),
+                psf_flux_err: Some(1.0),
+                midpoint_mjd: 60926.33038443287,
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        let mut points = vec![point(Band::F277W), point(Band::F200W), point(Band::F200W)];
+        RomanForcedPhot::sanitize_timeseries(&mut points);
+        let bands: Vec<_> = points.iter().map(|p| &p.dia_forced_source.band).collect();
+        assert_eq!(bands, [&Some(Band::F200W), &Some(Band::F277W)]);
+        assert!(points[1].jd - points[0].jd < 2e-8);
     }
 
     #[tokio::test]
@@ -1330,13 +1638,14 @@ mod tests {
             .clone()
             .unwrap()
             .into_iter()
-            .map(RomanCandidate::try_from)
+            .map(|dia_source| RomanCandidate::new(dia_source, None, &Survey::Roman))
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
         assert_eq!(prv_candidates.len(), 27);
         assert!(prv_candidates.iter().all(|pc| pc.object_id == object_id));
 
-        let candidate = RomanCandidate::new(alert.dia_source, alert.dia_object).unwrap();
+        let candidate =
+            RomanCandidate::new(alert.dia_source, alert.dia_object, &Survey::Roman).unwrap();
         assert_eq!(candidate.object_id, object_id);
         assert!((candidate.dia_source.ra - ra).abs() < 1e-6);
         assert!((candidate.dia_source.dec - dec).abs() < 1e-6);
@@ -1365,6 +1674,7 @@ mod tests {
         for (schema_id, path) in [
             (9u32, "tests/data/alerts/roman/alert_v00_09.avro"),
             (10, "tests/data/alerts/roman/alert.avro"),
+            (1_000_010, "tests/data/alerts/roman/stack.avro"),
         ] {
             let payload = std::fs::read(path).unwrap();
             let value = apache_avro::Reader::new(&payload[..])
@@ -1382,7 +1692,12 @@ mod tests {
                 decode_roman_alert(&mut schema_cache, &packet).unwrap(),
                 from_file
             );
-            assert_eq!(from_file.dia_source.dia_object_id, Some(49841446));
+            let (object, stacked) = match schema_id {
+                1_000_010 => (8001902000097763, true),
+                _ => (49841446, false),
+            };
+            assert_eq!(from_file.dia_source.dia_object_id, Some(object));
+            assert_eq!(from_file.stack.is_some(), stacked);
 
             packet[4] = 11;
             assert!(decode_roman_alert(&mut schema_cache, &packet).is_err());
@@ -1407,7 +1722,8 @@ mod tests {
 
         let (candid, object_id, bytes_content) = seed_roman_alert(&mut worker).await;
         let parsed_alert = decode_roman_alert(&mut worker.schema_cache, &bytes_content).unwrap();
-        let base_prv = RomanCandidate::try_from(parsed_alert.dia_source.clone()).unwrap();
+        let base_prv =
+            RomanCandidate::new(parsed_alert.dia_source.clone(), None, &Survey::Roman).unwrap();
         let mut adapter = RomanAuxBranchAdapter {
             lc_gen: PrvLightcurveGen::new(base_prv, candid + 1),
         };

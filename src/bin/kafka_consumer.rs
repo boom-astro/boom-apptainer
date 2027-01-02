@@ -77,7 +77,7 @@ struct Cli {
     exit_on_eof: bool,
 
     /// Override the topic name(s) (useful if data has been produced to a non-default topic)
-    #[arg(long, value_name = "TOPICS")]
+    #[arg(long, value_name = "TOPICS", value_delimiter = ',')]
     topics_override: Option<Vec<String>>,
 
     /// Name of the environment where this instance is deployed
@@ -213,9 +213,9 @@ async fn run(
             .await
         }
         Survey::Argus => consume_argus_lanes(&args, start, &date_label).await,
-        Survey::Roman => {
+        Survey::Roman | Survey::Jwst | Survey::ZtfSkydiff => {
             consume_with(
-                RomanAlertConsumer::new(None),
+                RomanAlertConsumer::new(args.survey.clone(), None),
                 &args,
                 start,
                 &date_label,

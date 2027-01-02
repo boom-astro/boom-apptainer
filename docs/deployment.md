@@ -268,10 +268,19 @@ volume paths, and the specific env keys injected into containers) belong here.
 | `BOOM_KAFKA__CONSUMER__DECAM__SECURITY_PROTOCOL` | No | `SASL_SSL` for the DESIRT broker. |
 | `BOOM_KAFKA__CONSUMER__DECAM__USERNAME` | No | DECam SASL username. |
 | `BOOM_KAFKA__CONSUMER__DECAM__SSL_CA_FILE` | No | Host path of the CA certificate that signs the DECam broker's certificate. It is mounted read-only into the DECam consumer. The certificate stays on the host, never in the repo. |
+| `BOOM_DECAM_SKYDIFF_SERVER` | No | Kafka bootstrap server of the alerts that skydiff makes from DECam images, next to or without those of DESIRT. Setting it adds the `decam-skydiff` compose profile, which starts their consumer and the DECam scheduler. |
+| `BOOM_DECAM_SKYDIFF_GROUP_ID` | No | Group ID of that consumer; defaults to `boom-decam-skydiff`. |
+| `BOOM_DECAM_SKYDIFF_TOPIC` | No | Topics to read, separated by commas; defaults to `decam_alerts`. Topics of stacked images, such as `decam_alerts_7d`, can be added. |
 | `BOOM_KAFKA__CONSUMER__ROMAN__SERVER` | No | Roman (RAPID) Kafka bootstrap server. Setting it adds the `roman` compose profile, which starts the Roman consumer. |
 | `BOOM_KAFKA__CONSUMER__ROMAN__GROUP_ID` | No | Roman consumer group ID. The broker only accepts group IDs that start with the account name and a dash, and each deployment needs its own. |
 | `BOOM_KAFKA__CONSUMER__ROMAN__USERNAME` | No | Roman SASL username. |
-| `BOOM_ROMAN_TOPIC` | No | RAPID topic to read; defaults to `rapid.public.rally`. |
+| `BOOM_ROMAN_TOPIC` | No | Roman topics to read, separated by commas; defaults to `rapid.public.rally`. Topics of stacked images, such as skydiff's `roman_alerts_7d`, can be added. |
+| `BOOM_KAFKA__CONSUMER__JWST__SERVER` | No | Kafka bootstrap server of the JWST alerts that skydiff makes. Nothing for JWST starts unless the `jwst` compose profile is given. |
+| `BOOM_KAFKA__CONSUMER__JWST__GROUP_ID` | No | JWST consumer group ID. |
+| `BOOM_JWST_TOPIC` | No | JWST topics to read, separated by commas; defaults to `jwst_alerts`. Topics of stacked images, such as `jwst_alerts_1d`, can be added. |
+| `BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__SERVER` | No | Kafka bootstrap server of the alerts that skydiff makes from ZTF's images, a survey of its own next to `ztf`. Setting it adds the `ztfskydiff` compose profile, which starts its consumer and scheduler. |
+| `BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__GROUP_ID` | No | Its consumer group ID. |
+| `BOOM_ZTFSKYDIFF_TOPIC` | No | Topics to read, separated by commas; defaults to `ztf_alerts`. Topics of stacked images, such as `ztf_alerts_7d`, can be added. |
 | `KAFKA_EXTERNAL_HOST` | No | Public Kafka hostname for the EXTERNAL listener; defaults to `localhost`. |
 | `PROMETHEUS_USER` | Yes | Basic-auth user for the Prometheus endpoint. |
 | `GRAFANA_ADMIN_USER` | No | Grafana admin user; defaults to `admin`. |

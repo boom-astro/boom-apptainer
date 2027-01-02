@@ -31,8 +31,9 @@ use crate::conf::AppConfig;
 use crate::enrichment::{
     models::{SharedModelPool, SharedModels},
     ArgusEnrichmentWorker, AskapEnrichmentWorker, DecamEnrichmentWorker, EnrichmentWorker,
-    EnrichmentWorkerError, LsstEnrichmentWorker, RomanEnrichmentWorker, SpectraEnrichmentWorker,
-    WinterEnrichmentWorker, ZtfEnrichmentWorker, ZtfSubsetWorker,
+    EnrichmentWorkerError, JwstEnrichmentWorker, LsstEnrichmentWorker, RomanEnrichmentWorker,
+    SpectraEnrichmentWorker, WinterEnrichmentWorker, ZtfEnrichmentWorker,
+    ZtfSkydiffEnrichmentWorker, ZtfSubsetWorker,
 };
 use crate::utils::{
     enums::Survey,
@@ -415,6 +416,8 @@ pub async fn run(
                     Survey::Askap => run_enrich_only::<AskapEnrichmentWorker>,
                     Survey::Argus => run_enrich_only::<ArgusEnrichmentWorker>,
                     Survey::Roman => run_enrich_only::<RomanEnrichmentWorker>,
+                    Survey::Jwst => run_enrich_only::<JwstEnrichmentWorker>,
+                    Survey::ZtfSkydiff => run_enrich_only::<ZtfSkydiffEnrichmentWorker>,
                     Survey::Fritz => run_enrich_only::<SpectraEnrichmentWorker<FritzSpectra>>,
                     Survey::Desi => run_enrich_only::<SpectraEnrichmentWorker<DesiSpectra>>,
                     Survey::Sdss => run_enrich_only::<SpectraEnrichmentWorker<SdssSpectra>>,
@@ -747,6 +750,8 @@ mod tests {
             Survey::Winter,
             Survey::Askap,
             Survey::Roman,
+            Survey::Jwst,
+            Survey::ZtfSkydiff,
         ] {
             assert!(
                 params(survey.clone(), Selection::All)
@@ -773,6 +778,8 @@ mod tests {
             Survey::Winter,
             Survey::Askap,
             Survey::Roman,
+            Survey::Jwst,
+            Survey::ZtfSkydiff,
         ] {
             let message = params(survey.clone(), Selection::Stale)
                 .validate_params()

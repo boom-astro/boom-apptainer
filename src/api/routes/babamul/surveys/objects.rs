@@ -169,6 +169,9 @@ struct RomanObj {
     properties: Option<RomanAlertProperties>,
     prv_candidates: Vec<RomanCandidate>,
     fp_hists: Vec<RomanForcedPhot>,
+    /// The same of stacked images, of every length together.
+    stack_candidates: Vec<RomanCandidate>,
+    stack_fp_hists: Vec<RomanForcedPhot>,
     cross_matches: serde_json::Value,
     best_host: Option<ObjHost>,
     survey_matches: GroundSurveyMatches,
@@ -184,6 +187,9 @@ struct DecamObj {
     properties: Option<DecamAlertProperties>,
     prv_candidates: Vec<DecamCandidate>,
     fp_hists: Vec<DecamForcedPhot>,
+    /// The same of stacked images, of every length together.
+    stack_candidates: Vec<DecamCandidate>,
+    stack_fp_hists: Vec<DecamForcedPhot>,
     cross_matches: serde_json::Value,
     best_host: Option<ObjHost>,
     survey_matches: GroundSurveyMatches,
@@ -390,6 +396,8 @@ pub async fn get_object(
                 properties: newest_alert.properties,
                 prv_candidates: aux_entry.prv_candidates,
                 fp_hists: aux_entry.fp_hists,
+                stack_candidates: aux_entry.stack_candidates,
+                stack_fp_hists: aux_entry.stack_fp_hists,
                 cross_matches: serde_json::json!(aux_entry.cross_matches),
                 best_host: best_host_of(aux_entry.host_galaxy.as_ref()),
                 survey_matches,
@@ -427,6 +435,8 @@ pub async fn get_object(
                 properties: newest_alert.properties,
                 prv_candidates: aux_entry.prv_candidates,
                 fp_hists: aux_entry.fp_hists,
+                stack_candidates: aux_entry.stack_candidates,
+                stack_fp_hists: aux_entry.stack_fp_hists,
                 cross_matches: serde_json::json!(aux_entry.cross_matches),
                 best_host: best_host_of(aux_entry.host_galaxy.as_ref()),
                 survey_matches,
@@ -622,15 +632,18 @@ fn infer_survey_from_objectid(value: &str) -> Result<(Survey, String), String> {
         return Ok((Survey::Lsst, digits.to_string()));
     }
 
-    if !upper.is_empty() && "ROMAN-".starts_with(&upper) {
-        return Ok((Survey::Roman, "ROMAN-".to_string()));
-    }
-    if let Some(digits) = upper
-        .strip_prefix("ROMAN-")
-        .or_else(|| upper.strip_prefix("ROMAN"))
-        .filter(|digits| digits.chars().all(|c| c.is_ascii_digit()))
-    {
-        return Ok((Survey::Roman, format!("ROMAN-{}", digits)));
+    for survey in [Survey::Roman, Survey::Decam] {
+        let prefix = format!("{survey}-");
+        if !upper.is_empty() && prefix.starts_with(&upper) {
+            return Ok((survey, prefix));
+        }
+        if let Some(digits) = upper
+            .strip_prefix(survey.as_str())
+            .map(|rest| rest.strip_prefix('-').unwrap_or(rest))
+            .filter(|digits| digits.chars().all(|c| c.is_ascii_digit()))
+        {
+            return Ok((survey, format!("{prefix}{digits}")));
+        }
     }
 
     // DECam: A, C or T + 15 digits + p or m + 6 digits (partial is accepted)

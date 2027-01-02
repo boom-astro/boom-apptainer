@@ -632,6 +632,40 @@ services:
     command:
       - /app/kafka_consumer
       - decam
+  # Alerts that skydiff makes from public DECam images.
+  consumer-decam-skydiff:
+    image: ${BOOM_IMAGE:-ghcr.io/boom-astro/boom:latest}
+    pull_policy: ${BOOM_PULL_POLICY:-build}
+    hostname: consumer-decam-skydiff
+    restart: always
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      BOOM_DATABASE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_CUTOUTS_STORAGE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_API__AUTH__SECRET_KEY: ${BOOM_API__AUTH__SECRET_KEY:?BOOM_API__AUTH__SECRET_KEY must be set}
+      BOOM_API__AUTH__ADMIN_PASSWORD: ${BOOM_API__AUTH__ADMIN_PASSWORD:?BOOM_API__AUTH__ADMIN_PASSWORD must be set}
+      BOOM_KAFKA__CONSUMER__DECAM__SERVER: ${BOOM_DECAM_SKYDIFF_SERVER:-}
+      BOOM_KAFKA__CONSUMER__DECAM__GROUP_ID: ${BOOM_DECAM_SKYDIFF_GROUP_ID:-boom-decam-skydiff}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      BOOM_DATABASE__HOST: mongo
+      BOOM_DATABASE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__TYPE: mongo
+      BOOM_CUTOUTS_STORAGE__HOST: mongo
+      BOOM_REDIS__HOST: valkey
+    networks:
+      - boom
+    profiles:
+      - decam-skydiff
+    volumes:
+      - ${BOOM_CONFIG_PATH:-./config.yaml}:/app/config.yaml
+    command:
+      - /app/kafka_consumer
+      - decam
+      - --topics-override
+      - ${BOOM_DECAM_SKYDIFF_TOPIC:-decam_alerts}
   consumer-roman:
     image: ${BOOM_IMAGE:-ghcr.io/boom-astro/boom:latest}
     pull_policy: ${BOOM_PULL_POLICY:-build}
@@ -668,6 +702,78 @@ services:
       - roman
       - --topics-override
       - ${BOOM_ROMAN_TOPIC:-rapid.public.rally}
+  consumer-jwst:
+    image: ${BOOM_IMAGE:-ghcr.io/boom-astro/boom:latest}
+    pull_policy: ${BOOM_PULL_POLICY:-build}
+    hostname: consumer-jwst
+    restart: always
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      BOOM_DATABASE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_CUTOUTS_STORAGE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_API__AUTH__SECRET_KEY: ${BOOM_API__AUTH__SECRET_KEY:?BOOM_API__AUTH__SECRET_KEY must be set}
+      BOOM_API__AUTH__ADMIN_PASSWORD: ${BOOM_API__AUTH__ADMIN_PASSWORD:?BOOM_API__AUTH__ADMIN_PASSWORD must be set}
+      BOOM_KAFKA__CONSUMER__JWST__SERVER: ${BOOM_KAFKA__CONSUMER__JWST__SERVER:-}
+      BOOM_KAFKA__CONSUMER__JWST__GROUP_ID: ${BOOM_KAFKA__CONSUMER__JWST__GROUP_ID:-}
+      BOOM_KAFKA__CONSUMER__JWST__SECURITY_PROTOCOL: ${BOOM_KAFKA__CONSUMER__JWST__SECURITY_PROTOCOL:-}
+      BOOM_KAFKA__CONSUMER__JWST__USERNAME: ${BOOM_KAFKA__CONSUMER__JWST__USERNAME:-}
+      BOOM_KAFKA__CONSUMER__JWST__PASSWORD: ${BOOM_KAFKA__CONSUMER__JWST__PASSWORD:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      BOOM_DATABASE__HOST: mongo
+      BOOM_DATABASE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__TYPE: mongo
+      BOOM_CUTOUTS_STORAGE__HOST: mongo
+      BOOM_REDIS__HOST: valkey
+    networks:
+      - boom
+    profiles:
+      - jwst
+    volumes:
+      - ${BOOM_CONFIG_PATH:-./config.yaml}:/app/config.yaml
+    command:
+      - /app/kafka_consumer
+      - jwst
+      - --topics-override
+      - ${BOOM_JWST_TOPIC:-jwst_alerts}
+  consumer-ztf-skydiff:
+    image: ${BOOM_IMAGE:-ghcr.io/boom-astro/boom:latest}
+    pull_policy: ${BOOM_PULL_POLICY:-build}
+    hostname: consumer-ztf-skydiff
+    restart: always
+    build:
+      context: .
+      dockerfile: Dockerfile
+    environment:
+      BOOM_DATABASE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_CUTOUTS_STORAGE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_API__AUTH__SECRET_KEY: ${BOOM_API__AUTH__SECRET_KEY:?BOOM_API__AUTH__SECRET_KEY must be set}
+      BOOM_API__AUTH__ADMIN_PASSWORD: ${BOOM_API__AUTH__ADMIN_PASSWORD:?BOOM_API__AUTH__ADMIN_PASSWORD must be set}
+      BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__SERVER: ${BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__SERVER:-}
+      BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__GROUP_ID: ${BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__GROUP_ID:-}
+      BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__SECURITY_PROTOCOL: ${BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__SECURITY_PROTOCOL:-}
+      BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__USERNAME: ${BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__USERNAME:-}
+      BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__PASSWORD: ${BOOM_KAFKA__CONSUMER__ZTFSKYDIFF__PASSWORD:-}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      BOOM_DATABASE__HOST: mongo
+      BOOM_DATABASE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__TYPE: mongo
+      BOOM_CUTOUTS_STORAGE__HOST: mongo
+      BOOM_REDIS__HOST: valkey
+    networks:
+      - boom
+    profiles:
+      - ztfskydiff
+    volumes:
+      - ${BOOM_CONFIG_PATH:-./config.yaml}:/app/config.yaml
+    command:
+      - /app/kafka_consumer
+      - ztfskydiff
+      - --topics-override
+      - ${BOOM_ZTFSKYDIFF_TOPIC:-ztf_alerts}
   # Runs queued tasks: catalog ingests, data migrations and reprocessing jobs.
   # Separate from the api service on purpose: these run for hours and are
   # memory-hungry, and an API restart or deploy must not kill one. A run
@@ -887,6 +993,7 @@ services:
       - boom
     profiles:
       - decam
+      - decam-skydiff
     volumes:
       - ${BOOM_CONFIG_PATH:-./config.yaml}:/app/config.yaml
     command:
@@ -955,6 +1062,68 @@ services:
     command:
       - /app/scheduler
       - roman
+  scheduler-jwst:
+    image: ${BOOM_IMAGE:-ghcr.io/boom-astro/boom:latest}
+    pull_policy: ${BOOM_PULL_POLICY:-build}
+    hostname: scheduler-jwst
+    restart: always
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BOOM_GIT_SHA: ${BOOM_GIT_SHA:-}
+    environment:
+      BOOM_DATABASE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_CUTOUTS_STORAGE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_API__AUTH__SECRET_KEY: ${BOOM_API__AUTH__SECRET_KEY:?BOOM_API__AUTH__SECRET_KEY must be set}
+      BOOM_API__AUTH__ADMIN_PASSWORD: ${BOOM_API__AUTH__ADMIN_PASSWORD:?BOOM_API__AUTH__ADMIN_PASSWORD must be set}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      BOOM_DATABASE__HOST: mongo
+      BOOM_DATABASE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__TYPE: mongo
+      BOOM_CUTOUTS_STORAGE__HOST: mongo
+      BOOM_REDIS__HOST: valkey
+    networks:
+      - boom
+    profiles:
+      - jwst
+    volumes:
+      - ${BOOM_CONFIG_PATH:-./config.yaml}:/app/config.yaml
+    command:
+      - /app/scheduler
+      - jwst
+  scheduler-ztf-skydiff:
+    image: ${BOOM_IMAGE:-ghcr.io/boom-astro/boom:latest}
+    pull_policy: ${BOOM_PULL_POLICY:-build}
+    hostname: scheduler-ztf-skydiff
+    restart: always
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        BOOM_GIT_SHA: ${BOOM_GIT_SHA:-}
+    environment:
+      BOOM_DATABASE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_CUTOUTS_STORAGE__PASSWORD: ${BOOM_DATABASE__PASSWORD:?BOOM_DATABASE__PASSWORD must be set}
+      BOOM_API__AUTH__SECRET_KEY: ${BOOM_API__AUTH__SECRET_KEY:?BOOM_API__AUTH__SECRET_KEY must be set}
+      BOOM_API__AUTH__ADMIN_PASSWORD: ${BOOM_API__AUTH__ADMIN_PASSWORD:?BOOM_API__AUTH__ADMIN_PASSWORD must be set}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-collector:4317
+      BOOM_DATABASE__HOST: mongo
+      BOOM_DATABASE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__USERNAME: ${BOOM_DATABASE__USERNAME:-mongoadmin}
+      BOOM_CUTOUTS_STORAGE__TYPE: mongo
+      BOOM_CUTOUTS_STORAGE__HOST: mongo
+      BOOM_REDIS__HOST: valkey
+    networks:
+      - boom
+    profiles:
+      - ztfskydiff
+    volumes:
+      - ${BOOM_CONFIG_PATH:-./config.yaml}:/app/config.yaml
+    command:
+      - /app/scheduler
+      - ztfskydiff
   # Moving-object discovery: once each ZTF night is over, links the last
   # `linker.window_nights` nights of unassociated detections, stores the tracks
   # in ZTF_tracks, and logs the recall on objects IPAC identified. Settings are

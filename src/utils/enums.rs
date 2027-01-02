@@ -34,6 +34,12 @@ pub enum Survey {
     Argus,
     #[serde(alias = "roman")]
     Roman,
+    #[serde(alias = "jwst")]
+    Jwst,
+    /// What skydiff finds in the images of ZTF, next to ZTF's own alerts.
+    #[serde(alias = "ztfskydiff")]
+    #[value(name = "ztfskydiff")]
+    ZtfSkydiff,
     #[serde(alias = "fritz")]
     Fritz,
     #[serde(alias = "desi")]
@@ -56,6 +62,8 @@ impl Survey {
             Survey::Askap => "ASKAP",
             Survey::Argus => "ARGUS",
             Survey::Roman => "ROMAN",
+            Survey::Jwst => "JWST",
+            Survey::ZtfSkydiff => "ZTFSKYDIFF",
             Survey::Fritz => "FRITZ",
             Survey::Desi => "DESI",
             Survey::Sdss => "SDSS",
@@ -78,11 +86,12 @@ impl Survey {
 
     fn observatory_timezone(&self) -> Tz {
         match self {
-            Survey::Ztf | Survey::Winter => Tz::America__Los_Angeles,
+            Survey::Ztf | Survey::ZtfSkydiff | Survey::Winter => Tz::America__Los_Angeles,
             Survey::Lsst | Survey::Decam => Tz::America__Santiago,
             Survey::Askap => Tz::Australia__Perth,
             Survey::Argus => Tz::America__Chicago,
             Survey::Roman => Tz::UTC,
+            Survey::Jwst => Tz::UTC,
             // Spectra arrive from many sites and in bulk releases, so nights are UTC.
             Survey::Fritz | Survey::Desi | Survey::Sdss | Survey::Lamost | Survey::Fourmost => {
                 Tz::UTC
